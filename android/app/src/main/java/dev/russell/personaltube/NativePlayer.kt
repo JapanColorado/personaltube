@@ -38,8 +38,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import java.net.URL
@@ -55,8 +53,10 @@ import kotlin.math.min
  * quality and speed menu, a sound-only mode, double-tap to seek and swipes for brightness and volume.
  *
  * The page asks for it through the JS bridge in MainActivity (PTNative.play) and hears back through
- * window.ptNative('ended' | 'error', ...). Like the web player it reports to the server every 15 seconds where it is
- * and how long it played, marks the video watched at 90%, and on the end hands over to the page's stop screen.
+ * window.ptNative('ended' | 'error', ...); the offline screen starts downloads in it directly. Like the web player it
+ * reports to the server every 15 seconds where it is and how long it played (through Server, which keeps what does
+ * not get through for later), marks the video watched at 90%, and on the end closes and hands over to the page's
+ * stop screen, if a page is showing.
  */
 @UnstableApi
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility", "SetTextI18n")
@@ -183,7 +183,8 @@ class NativePlayer(private val act: MainActivity) {
         if (vid != null) stop()
         gen++
         vid = j.getString("vid"); title = j.optString("title"); channel = j.optString("channel"); thumb = j.optString("thumb")
-        speed = j.optDouble("speed", 1.0).toFloat()
+        speed = j.optDouble("speed", prefs.getFloat("speed", 1f).toDouble()).toFloat()
+        prefs.edit().putFloat("speed", speed).apply()  // the offline screen has no page to say which speed
         maxHeight = prefs.getString("quality", "720")!!.toInt()
         audioOnly = prefs.getBoolean("audio_only", false)
         info = null; retried = false; segs = emptyList(); bar.segs = segs; marked = false; today = null
@@ -378,7 +379,8 @@ class NativePlayer(private val act: MainActivity) {
     private fun sponsorLoad() {
         val (g, v) = gen to vid!!
         io.execute {
-            val r = Server.get("/api/sponsor/$v") ?: return@execute
+            // the server applies the SponsorBlock settings; a download keeps the answer it got, for playing offline
+            val r = Server.get("/api/sponsor/$v") ?: Downloads.meta(v).optString("sponsor").takeIf { it.isNotEmpty() } ?: return@execute
             val list = runCatching {
                 val a = JSONObject(r).getJSONArray("segs")
                 (0 until a.length()).map { k ->
@@ -395,16 +397,17 @@ class NativePlayer(private val act: MainActivity) {
         if (marked) return
         marked = true
         val v = vid ?: return
-        io.execute { Server.post("/api/watched/$v", """{"watched": true}""") }
+        io.execute { Server.report("/api/watched/$v", JSONObject().put("watched", true)) }
     }
 
     private fun report(after: ((String?) -> Unit)? = null) {
         val v = vid ?: return
-        val body = JSONObject().put("pos", pos).put("dur", dur).put("played", played).toString()
+        val body = JSONObject().put("pos", pos).put("dur", dur).put("played", played)
+        Server.keepPosition(v, pos, dur)
         played = 0.0
         lastSent = SystemClock.elapsedRealtime()
         io.execute {
-            val r = Server.post("/api/progress/$v", body)
+            val r = Server.report("/api/progress/$v", body)
             if (r != null) today = r
             if (after != null) main.post { after(r ?: today) }
         }
@@ -594,17 +597,4 @@ class SegBar(ctx: Context, private val accent: Int, private val onSeek: (Double)
         invalidate()
         return true
     }
-}
-
-/** Calls to this phone's own server (server.py, on 127.0.0.1). Blocking: call off the main thread. */
-object Server {
-    private const val ORIGIN = "http://127.0.0.1:8765"
-    private val json = "application/json".toMediaType()
-
-    fun get(path: String): String? = call(okhttp3.Request.Builder().url(ORIGIN + path).build())
-    fun post(path: String, body: String): String? = call(okhttp3.Request.Builder().url(ORIGIN + path).post(body.toRequestBody(json)).build())
-
-    private fun call(r: okhttp3.Request): String? = runCatching {
-        Net.client.newCall(r).execute().use { if (it.isSuccessful) it.body?.string() else null }
-    }.getOrNull()
 }

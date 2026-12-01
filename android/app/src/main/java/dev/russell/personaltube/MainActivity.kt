@@ -9,53 +9,58 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
-import android.provider.DocumentsContract
-import android.provider.Settings
+import android.text.TextUtils
+import android.util.Rational
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
-import android.util.Rational
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
-import com.chaquo.python.Python
-import com.chaquo.python.android.AndroidPlatform
 import com.google.common.util.concurrent.ListenableFuture
 import org.json.JSONObject
 import java.io.File
 import kotlin.concurrent.thread
 
 /**
- * The app: it starts the same server the desktop runs (Python, inside this process, on 127.0.0.1:8765) from the
- * project folder that Syncthing keeps on the phone, and shows its pages in a WebView. Videos play in the app's own
- * player (NativePlayer), which sits above the page while one plays, and fills the screen in landscape or picture in
- * picture. The phone has its own state.db in app storage; the two devices exchange changes through the folder's
- * sync/ directory (sync.py). Downloads stay on the phone (Downloads).
+ * The app: a WebView showing the PersonalTube pages from the server on the VPS (Server.origin, behind Cloudflare
+ * Access; the login, by a code emailed to the owner, happens in the WebView too), with a few things only the phone
+ * can do. Videos play in the app's own player (NativePlayer), which sits above the page while one plays, and fills
+ * the screen in landscape or picture in picture. Downloads stay on the phone (Downloads). When the server cannot be
+ * reached, a native screen lists the downloads instead, and they play from the file.
  */
 @UnstableApi
 class MainActivity : Activity() {
-    private val origin = "http://127.0.0.1:8765"
-    private val prefs by lazy { getSharedPreferences("app", MODE_PRIVATE) }
+    private val origin get() = Server.origin
     private lateinit var root: FrameLayout
+    private lateinit var content: FrameLayout   // below the player: the page, or the offline screen over it
     private var web: WebView? = null
+    private var offline: View? = null
     private var fullscreen: View? = null
     private var fullscreenDone: WebChromeClient.CustomViewCallback? = null
     private var filePick: ValueCallback<Array<Uri>>? = null
@@ -66,20 +71,30 @@ class MainActivity : Activity() {
     var inPip = false; private set
     private var leftPip = false   // out of picture in picture, and not known yet whether expanded or closed
     private var stopped = false
-    private var askedAccess = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Server.init(applicationContext, intent)
+        Downloads.init(applicationContext)
+        // what the app kept before 2.0, when it ran the server itself: the Python runtime, unpacked on first start
+        thread { File(filesDir, "chaquopy").takeIf { it.isDirectory }?.deleteRecursively() }
         root = FrameLayout(this)
         setContentView(root)
-        begin()
+        show()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (BuildConfig.DEBUG && intent.hasExtra("server")) {  // a debug build pointed at another server
+            Server.init(applicationContext, intent)
+            retry()
+        }
     }
 
     override fun onResume() {
         super.onResume()
         web?.onResume()
         leftPip = false  // the picture-in-picture window was expanded, not closed
-        if (web == null && !starting && askedAccess) { askedAccess = false; begin() }  // back from the system's file access screen
     }
 
     override fun onStart() {
@@ -87,94 +102,13 @@ class MainActivity : Activity() {
         stopped = false
     }
 
-    private fun folder(): String = prefs.getString("folder", null) ?: GUESSES.firstOrNull { ok(it) } ?: GUESSES[0]
-
-    private fun ok(path: String) = File(path, "server.py").isFile && File(path, "videos.jsonl").isFile
-
-    private fun begin() {
-        when {
-            !Environment.isExternalStorageManager() -> setup(
-                "PersonalTube reads its library and code from the project folder that Syncthing keeps on this phone, " +
-                    "and writes this phone's changes back there. Android asks you to allow that once.",
-                "Allow file access"
-            ) {
-                askedAccess = true
-                startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
-            }
-            !ok(folder()) -> chooseFolder(null)
-            else -> launch()
-        }
-    }
-
-    // ---- first run: file access, then the folder
-
     private fun dp(n: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, n.toFloat(), resources.displayMetrics).toInt()
 
-    private fun column(): LinearLayout {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(24), dp(24), dp(24), dp(24))
-        }
-        root.removeAllViews()
-        web = null
-        root.addView(col, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        return col
-    }
+    // ---- the page
 
-    private fun text(col: LinearLayout, s: String, size: Float = 16f) =
-        TextView(this).apply { text = s; textSize = size; setPadding(0, 0, 0, dp(16)); setTextIsSelectable(true) }.also { col.addView(it) }
-
-    private fun button(col: LinearLayout, s: String, act: () -> Unit) =
-        Button(this).apply { text = s; isAllCaps = false; setOnClickListener { act() } }.also { col.addView(it) }
-
-    private fun setup(msg: String, label: String, act: () -> Unit) {
-        val col = column()
-        text(col, "PersonalTube", 24f)
-        text(col, msg)
-        button(col, label, act)
-    }
-
-    private fun chooseFolder(problem: String?) {
-        val col = column()
-        text(col, "PersonalTube", 24f)
-        text(col, problem ?: "Where is the personaltube folder on this phone? It is the one Syncthing copies from your " +
-            "computer, holding server.py and videos.jsonl. If it is not here yet, let Syncthing finish first.")
-        val box = EditText(this).apply { setText(folder()); isSingleLine = true }
-        col.addView(box)
-        button(col, "Browse") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER) }
-        button(col, "Start") {
-            val path = box.text.toString().trim().trimEnd('/')
-            if (ok(path)) {
-                prefs.edit().putString("folder", path).apply()
-                launch()
-            } else {
-                chooseFolder("There is no server.py and videos.jsonl in $path. Pick the personaltube folder itself, and check that Syncthing has finished copying it.")
-            }
-        }
-    }
-
-    // ---- the server and the page
-
-    private fun launch() {
-        val col = column()
-        text(col, "Loading the library…").gravity = Gravity.CENTER
-        starting = true
-        val dir = folder()
-        thread {
-            try {
-                if (!Python.isStarted()) Python.start(AndroidPlatform(applicationContext))
-                Downloads.init(applicationContext)
-                Python.getInstance().getModule("ptboot")
-                    .callAttr("start", dir, File(filesDir, "state.db").path, Downloads.dir.path, PyHook(this))
-                runOnUiThread { starting = false; show() }
-            } catch (e: Throwable) {
-                runOnUiThread {
-                    starting = false
-                    chooseFolder("The app could not start from $dir:\n\n${e.message?.takeLast(900)}")
-                }
-            }
-        }
+    private fun ours(u: Uri): Boolean {
+        val s = u.toString()
+        return s == origin || s.startsWith("$origin/") || u.host.orEmpty().endsWith(".cloudflareaccess.com")
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -185,12 +119,30 @@ class MainActivity : Activity() {
         w.settings.javaScriptEnabled = true
         w.settings.domStorageEnabled = true   // theme and the current sitting's intent
         w.settings.mediaPlaybackRequiresUserGesture = true  // nothing plays without a tap
+        CookieManager.getInstance().setAcceptCookie(true)  // the Access login
         w.webViewClient = object : WebViewClient() {
-            // Only the app's own pages open here. Anything else (a link out, "Watch on YouTube") goes to the phone's browser.
+            // The app's own pages and the Access login open here. Anything else (a link out, "Watch on YouTube") goes
+            // to the phone's browser.
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                if (!request.isForMainFrame || request.url.toString().startsWith(origin)) return false
+                if (!request.isForMainFrame || ours(request.url)) return false
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
                 return true
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) showOffline()
+            }
+
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                // 502/530 and friends: Cloudflare is there but the tunnel or the server is not
+                if (request.isForMainFrame && response.statusCode >= 500 && ours(request.url)) showOffline()
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (url.startsWith(origin) && offline == null) {
+                    CookieManager.getInstance().flush()
+                    thread { Server.flush() }  // watch reports made while the server was out of reach
+                }
             }
         }
         w.webChromeClient = object : WebChromeClient() {
@@ -225,10 +177,11 @@ class MainActivity : Activity() {
         native?.release()
         val np = NativePlayer(this)
         val box = AspectBox(this).apply { addView(np.view); visibility = View.GONE }
+        content = FrameLayout(this).apply { addView(w, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT) }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(box, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            addView(w, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         root.removeAllViews()
         root.addView(col, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -236,6 +189,72 @@ class MainActivity : Activity() {
         native = np
         playerBox = box
         w.loadUrl("$origin/")
+    }
+
+    /** Back from the offline screen to the page. */
+    private fun retry() {
+        native?.stop()  // a download playing from the offline screen: the page does not know it, so it could not stop it
+        offline?.let { content.removeView(it) }
+        offline = null
+        web?.loadUrl("$origin/")
+    }
+
+    // ---- offline: the downloads, which play from the file
+
+    fun showOffline() = runOnUiThread {
+        offline?.let { content.removeView(it) }
+        val bg = Color.parseColor("#0F0F0F")
+        val muted = Color.parseColor("#AAAAAA")
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(24), dp(16), dp(24)) }
+        fun label(s: String, size: Float, color: Int = Color.WHITE, bold: Boolean = false) = TextView(this).apply {
+            text = s; textSize = size; setTextColor(color); if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+        list.addView(label("Can't reach PersonalTube", 22f, bold = true))
+        list.addView(label("No connection to the server. Downloaded videos still play.", 14f, muted).apply { setPadding(0, dp(6), 0, dp(12)) })
+        list.addView(Button(this).apply {
+            text = "Try again"; isAllCaps = false; setTextColor(Color.BLACK)
+            background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(Color.parseColor("#3FCFB9")) }
+            setOnClickListener { retry() }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)))
+        val items = runCatching { JSONObject(Downloads.json()).getJSONArray("items") }.getOrNull()
+        if (items == null || items.length() == 0) {
+            list.addView(label("Nothing downloaded on this phone.", 14f, muted).apply { setPadding(0, dp(24), 0, 0) })
+        } else {
+            list.addView(label("Downloads", 16f, bold = true).apply { setPadding(0, dp(28), 0, dp(8)) })
+            for (k in 0 until items.length()) {
+                val o = items.getJSONObject(k)
+                val vid = o.getString("vid")
+                val title = o.optString("title").ifEmpty { vid }
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(8), 0, dp(8))
+                    isClickable = true
+                    setOnClickListener { playDownload(vid, title, o.optString("channel")) }
+                }
+                val img = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; setBackgroundColor(Color.parseColor("#222222")) }
+                Downloads.thumb(vid)?.let { f -> BitmapFactory.decodeFile(f.path)?.let(img::setImageBitmap) }
+                row.addView(img, LinearLayout.LayoutParams(dp(128), dp(72)))
+                val text = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
+                text.addView(label(title, 15f).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+                val dur = o.optDouble("dur").takeUnless { it.isNaN() }?.let { fmtDur(it) }
+                text.addView(label(listOfNotNull(o.optString("channel").ifEmpty { null }, dur).joinToString("  ·  "), 13f, muted))
+                row.addView(text, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                list.addView(row)
+            }
+        }
+        val v = ScrollView(this).apply { setBackgroundColor(bg); isFillViewport = true; addView(list) }
+        content.addView(v, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        offline = v
+    }
+
+    private fun playDownload(vid: String, title: String, channel: String) {
+        val j = JSONObject().put("vid", vid).put("title", title).put("channel", channel).put("start", Server.position(vid))
+        Downloads.thumb(vid)?.let { j.put("thumb", Uri.fromFile(it).toString()) }
+        native?.play(j)
+    }
+
+    private fun fmtDur(s: Double): String {
+        val t = s.toLong()
+        return if (t >= 3600) "%d:%02d:%02d".format(t / 3600, t / 60 % 60, t % 60) else "%d:%02d".format(t / 60, t % 60)
     }
 
     // ---- the player's place on screen
@@ -255,7 +274,7 @@ class MainActivity : Activity() {
         val big = full || inPip
         box.fill = big
         box.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, if (big) 0 else ViewGroup.LayoutParams.WRAP_CONTENT, if (big) 1f else 0f)
-        web?.visibility = if (big && box.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        content.visibility = if (big && box.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         window.insetsController?.let {
             if (big) {
                 it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -360,16 +379,14 @@ class MainActivity : Activity() {
         @JavascriptInterface fun playing(): Boolean = native?.playing ?: false
         @JavascriptInterface fun prefs(): String = native?.prefsJson() ?: "{}"
         @JavascriptInterface fun setPref(k: String, v: String) = runOnUiThread { native?.setPref(k, v) }
-    }
-
-    /** What server.py calls as NATIVE (through Chaquopy) to download on this phone. */
-    class PyHook(private val act: MainActivity) {
-        fun download(vid: String, quality: Int) {
-            act.askNotifications()
-            Downloads.start(vid, quality)
+        @JavascriptInterface fun downloads(): String = Downloads.json()
+        @JavascriptInterface fun download(vid: String, quality: Int, meta: String) {
+            askNotifications()
+            Downloads.start(vid, quality, runCatching { JSONObject(meta) }.getOrElse { JSONObject() })
         }
-        fun cancel(vid: String) = Downloads.cancel(vid)
-        fun jobs(): String = Downloads.json()
+        @JavascriptInterface fun removeDownload(vid: String) = Downloads.remove(vid)
+        /** The page lost the server after it loaded: show the downloads instead. */
+        @JavascriptInterface fun offline() = showOffline()
     }
 
     fun askNotifications() {  // for the download progress notification
@@ -389,13 +406,6 @@ class MainActivity : Activity() {
             }
             filePick?.onReceiveValue(uris)
             filePick = null
-        } else if (requestCode == PICK_FOLDER && resultCode == RESULT_OK) {
-            // "primary:Projects/personaltube" is /storage/emulated/0/Projects/personaltube
-            val id = data?.data?.let { DocumentsContract.getTreeDocumentId(it) } ?: return
-            val (volume, rel) = id.split(":", limit = 2).let { it[0] to it.getOrElse(1) { "" } }
-            val base = if (volume == "primary") Environment.getExternalStorageDirectory().path else "/storage/$volume"
-            prefs.edit().putString("folder", "$base/$rel".trimEnd('/')).apply()
-            chooseFolder(null)
         }
     }
 
@@ -405,7 +415,8 @@ class MainActivity : Activity() {
         when {
             full -> setFullscreen(false)
             fullscreen != null -> fullscreenDone?.onCustomViewHidden()
-            w != null && w.canGoBack() -> w.goBack()
+            offline != null && playerBox?.visibility == View.VISIBLE -> native?.stop()
+            offline == null && w != null && w.canGoBack() -> w.goBack()
             else -> @Suppress("DEPRECATION") super.onBackPressed()
         }
     }
@@ -429,10 +440,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val PICK_FILES = 1
-        private const val PICK_FOLDER = 2
         private const val ASK_NOTIFY = 3
-        private var starting = false
-        private val GUESSES = listOf("Projects/personaltube", "Sync/Projects/personaltube", "Syncthing/Projects/personaltube", "personaltube")
-            .map { "${Environment.getExternalStorageDirectory().path}/$it" }
     }
 }

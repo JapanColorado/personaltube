@@ -3,13 +3,12 @@ import java.util.Properties
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
-    id("com.chaquo.python")
 }
 
-// The app is a Python runtime with the server's dependencies, a WebView for the pages, and a native video player
-// (NewPipeExtractor finds the streams, Media3 plays them; see NativePlayer.kt). server.py, static/ and the library
-// are not packed in; they are read from the project folder that Syncthing keeps on the phone, so a change made on
-// the desktop reaches the phone without a new build.
+// The app is a WebView showing the pages of the PersonalTube server on the VPS (https://yt.rdwhite.fyi, behind
+// Cloudflare Access), plus a native video player (NewPipeExtractor finds the streams, Media3 plays them; see
+// NativePlayer.kt), native downloads, and an offline screen that plays them. Changes to the server or the pages
+// reach the phone with the next deploy, without a new build.
 
 // Commit count of HEAD (CI checks out full history, so local and CI builds agree); 1 outside git. In CI a failure
 // stops the build: a release numbered 1 would be published and would then stand in the way of every later one.
@@ -29,7 +28,7 @@ android {
         // Every push to main that changes the app publishes a release (.github/workflows/android.yml), so the version
         // tracks the commit count. Bump the base versionName by hand for notable changes.
         versionCode = gitCommitCount
-        versionName = "1.0.$gitCommitCount"
+        versionName = "2.0.$gitCommitCount"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 
@@ -52,8 +51,11 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"  // installs next to the released app, with its own data
+            // the laptop's dev server (pixi run start), as the emulator sees it; `--es server <url>` at launch overrides
+            buildConfigField("String", "SERVER", "\"http://10.0.2.2:8780\"")
         }
         release {
+            buildConfigField("String", "SERVER", "\"https://yt.rdwhite.fyi\"")
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
@@ -65,6 +67,7 @@ android {
         isCoreLibraryDesugaringEnabled = true  // NewPipeExtractor uses java.nio.file, which Android has only from API 33
     }
     kotlinOptions { jvmTarget = "17" }
+    buildFeatures { buildConfig = true }
     packaging { resources { excludes += listOf("META-INF/DEPENDENCIES", "META-INF/*.kotlin_module") } }
 }
 
@@ -78,19 +81,4 @@ dependencies {
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
-}
-
-chaquopy {
-    defaultConfig {
-        version = "3.12"
-        buildPython("/usr/bin/python3.12")
-        pip {
-            // FastAPI from before it needed pydantic 2, whose compiled core has no Android build. server.py uses
-            // nothing newer.
-            install("fastapi==0.99.1")
-            install("pydantic==1.10.21")
-            install("uvicorn==0.34.0")
-            install("numpy==1.26.2")  // what Chaquopy has a build of; server.py keeps to what works there and on the desktop's numpy 2
-        }
-    }
 }

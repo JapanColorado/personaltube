@@ -1,7 +1,7 @@
 # Every push to main that passes the checks publishes a signed APK as a GitHub release, which
 # Obtainium on the phone installs as an update. PRs and docs-only pushes just run the checks.
-# Only android/ is built into the APK: server.py, static/ and the library reach the phone through
-# Syncthing, so changes to them need no release.
+# Only android/ is built into the APK: the app shows the pages of the server on the VPS
+# (https://yt.rdwhite.fyi), so changes to server.py, static/ or the library need a deploy, not a release.
 name: Android
 
 on:
@@ -31,7 +31,6 @@ env:
 
 jobs:
   build:
-    # 24.04 ships /usr/bin/python3.12, which Chaquopy uses as its build Python (app/build.gradle.kts)
     runs-on: ubuntu-24.04
     permissions:
       contents: write

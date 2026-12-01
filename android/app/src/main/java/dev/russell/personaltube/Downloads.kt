@@ -22,15 +22,18 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
- * The phone's downloads. The server (server.py, through NATIVE) asks for them and lists the finished files; this
- * fetches them one at a time: H.264 picture and AAC sound in pieces, joined into one .mp4 with MediaMuxer. Files are
- * <dir>/<vid>.mp4, beside the <vid>.json the server wrote; work in progress lives in <dir>/.part.
+ * The phone's downloads. The page asks for them through the JS bridge (PTNative.download, .downloads,
+ * .removeDownload); this fetches them one at a time: H.264 picture and AAC sound in pieces, joined into one .mp4 with
+ * MediaMuxer. Files are <dir>/<vid>.mp4, beside <vid>.json (title, channel, length, height, the server's SponsorBlock
+ * answer) and <vid>.jpg (the thumbnail), so the offline screen can list and play them with no server; work in
+ * progress lives in <dir>/.part.
  */
 object Downloads {
     class Job(@Volatile var state: String = "queued", @Volatile var frac: Double = 0.0, @Volatile var error: String? = null) {
         @Volatile var cancel = false
     }
 
+    private val VID = Regex("[A-Za-z0-9_-]{11}")
     private const val CHUNK = 4L shl 20  // YouTube slows down long single requests; 4 MiB pieces are not slowed
     lateinit var dir: File
     private lateinit var app: Context
@@ -45,10 +48,15 @@ object Downloads {
     }
 
     fun file(vid: String) = File(dir, "$vid.mp4").takeIf { it.isFile }
+    fun thumb(vid: String) = File(dir, "$vid.jpg").takeIf { it.isFile }
+    fun meta(vid: String): JSONObject = runCatching { JSONObject(File(dir, "$vid.json").readText()) }.getOrElse { JSONObject() }
 
-    fun start(vid: String, quality: Int) {
+    /** meta: {title, channel, dur, thumb} from the page. */
+    fun start(vid: String, quality: Int, meta: JSONObject) {
+        if (!VID.matches(vid)) return
         val old = jobs[vid]
         if (old != null && old.state != "error" && !old.cancel) return
+        if (file(vid) == null) File(dir, "$vid.json").writeText(meta.toString())
         val job = Job()
         jobs[vid] = job
         DownloadService.update(app)
@@ -57,6 +65,7 @@ object Downloads {
             job.state = "running"
             DownloadService.update(app)
             try {
+                extras(vid)
                 fetch(vid, quality, job)
                 jobs.remove(vid, job)
             } catch (e: Throwable) {
@@ -74,11 +83,40 @@ object Downloads {
         DownloadService.update(app)
     }
 
-    fun json(): String = JSONObject().apply {
+    /** Stops a download that is under way, or deletes a finished one, with what is kept beside it. */
+    fun remove(vid: String) {
+        if (!VID.matches(vid)) return
+        cancel(vid)
+        listOf("mp4", "json", "jpg").forEach { File(dir, "$vid.$it").delete() }
+    }
+
+    /** The finished downloads, newest first, and the jobs. The page's PTNative.downloads(). */
+    fun json(): String {
+        val items = (dir.listFiles() ?: emptyArray()).filter { it.isFile && it.name.endsWith(".mp4") && VID.matches(it.nameWithoutExtension) }
+            .map { f ->
+                val m = meta(f.nameWithoutExtension)
+                JSONObject().put("vid", f.nameWithoutExtension).put("title", m.optString("title")).put("channel", m.optString("channel"))
+                    .put("dur", m.opt("dur") ?: JSONObject.NULL).put("size", f.length()).put("height", m.opt("height") ?: JSONObject.NULL)
+                    .put("ts", m.optDouble("ts").takeUnless { it.isNaN() } ?: (f.lastModified() / 1000.0))
+            }.sortedByDescending { it.getDouble("ts") }
+        val js = JSONObject()
         jobs.forEach { (vid, j) ->
-            put(vid, JSONObject().put("state", j.state).put("frac", j.frac).apply { j.error?.let { put("error", it) } })
+            js.put(vid, JSONObject().put("state", j.state).put("frac", j.frac).apply { j.error?.let { put("error", it) } })
         }
-    }.toString()
+        return JSONObject().put("items", org.json.JSONArray(items)).put("jobs", js)
+            .put("free", runCatching { dir.usableSpace }.getOrNull() ?: JSONObject.NULL).toString()
+    }
+
+    /** What the offline screen needs besides the video: the thumbnail, and the server's SponsorBlock segments. */
+    private fun extras(vid: String) {
+        val m = meta(vid)
+        val thumb = m.optString("thumb")
+        if (thumb.startsWith("http") && thumb(vid) == null) runCatching {
+            val r = Net.client.newCall(okhttp3.Request.Builder().url(thumb).build()).execute()
+            r.use { if (it.isSuccessful) it.body?.byteStream()?.use { s -> File(dir, "$vid.jpg").outputStream().use { o -> s.copyTo(o) } } }
+        }
+        Server.get("/api/sponsor/$vid")?.let { File(dir, "$vid.json").writeText(meta(vid).put("sponsor", it).toString()) }
+    }
 
     private class Status(val code: Int) : IOException("YouTube answered $code for the stream")
 

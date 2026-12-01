@@ -61,6 +61,7 @@ async function api(path, body, method) {
 // the connection dropped), say so once, with a way to sign in again; reloading the page goes through the login.
 let signedOutShown = false;
 function signedOut() {
+  if (NATIVE && NATIVE.offline) return NATIVE.offline();   // the phone shows its own screen: Try again, and the downloads
   if (signedOutShown || !document.body) return;
   signedOutShown = true;
   const el = document.createElement('div');
