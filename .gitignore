@@ -1,15 +1,20 @@
 .pixi/
 state.db
+state.db-*
 youtube_meta.jsonl
 .env
 __pycache__/
+# the server's data (on the server) and the laptop's copy of it (scripts/pull_server_backup.sh)
+data/
+server-backup/
+# left over from before the server: the Syncthing change logs and desktop downloads
 sync/
+downloads/
 android/.gradle/
 android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties
-downloads/
 
 # Signing (CI writes keystore.properties from the repo secrets)
 android/keystore.properties

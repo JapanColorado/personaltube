@@ -1,0 +1,33 @@
+# The server copy of PersonalTube, reached only through the Cloudflare Tunnel (see ../server/README.md):
+#
+#   docker network create edge        # once; shared with the cloudflared container
+#   docker compose up -d --build
+#
+# Nothing is published on the host: cloudflared, on the same `edge` network, forwards https://yt.rdwhite.fyi to
+# http://personaltube-web:8000, behind a Cloudflare Access login that the server checks too (access.py).
+# Run this from the checkout, next to .env (YOUTUBE_API_KEY, PT_ACCESS_TEAM, PT_ACCESS_AUD, PT_ACCESS_EMAILS) and
+# data/ (state.db, youtube_meta.jsonl), which stay on the host.
+services:
+  web:
+    build: .
+    image: personaltube
+    container_name: personaltube-web
+    restart: unless-stopped
+    init: true  # so the container stops promptly on SIGTERM
+    # Your user on the host, so the files in data/ keep their owner.
+    user: "${PT_UID:-1000}:${PT_GID:-1000}"
+    env_file: .env
+    environment:
+      TZ: ${TZ:-Europe/London}
+    volumes:
+      - ./data:/app/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 700m  # the VPS has 1.8 GB and no swap; keep a runaway from taking the finance app down with it
+    networks: [edge]
+
+networks:
+  edge:
+    external: true

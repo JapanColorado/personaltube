@@ -1,0 +1,15 @@
+# Only what the Dockerfile copies is needed; keep the rest (and anything private) out of the build context.
+*
+!pixi.toml
+!pixi.lock
+!videos.jsonl
+!mentions.jsonl
+!related.jsonl
+!taxonomy.json
+!embeddings.npy
+!embedding_ids.json
+!server.py
+!access.py
+!ytkey.py
+!fetch_youtube_meta.py
+!static

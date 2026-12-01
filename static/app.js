@@ -49,10 +49,24 @@ async function api(path, body, method) {
   const opts = (body !== undefined || method)
     ? { method: method || 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}), keepalive: path.startsWith('/progress/') }
     : undefined;
-  const r = await fetch('/api' + path, opts);
+  let r;
+  try { r = await fetch('/api' + path, { redirect: 'manual', ...opts }); } catch (e) { signedOut(); throw new Error('the server could not be reached'); }
+  // Cloudflare Access answers a request whose login has run out with a redirect to its login page
+  if (r.type === 'opaqueredirect' || r.status === 401) { signedOut(); throw new Error('the login has run out'); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : r.statusText);
   return j;
+}
+// The server is on the VPS behind a Cloudflare Access login. When a request fails because that login ran out (or
+// the connection dropped), say so once, with a way to sign in again; reloading the page goes through the login.
+let signedOutShown = false;
+function signedOut() {
+  if (signedOutShown || !document.body) return;
+  signedOutShown = true;
+  const el = document.createElement('div');
+  el.className = 'note err signedout';
+  el.innerHTML = 'Lost touch with the server: the login may have run out, or the connection dropped. <button class="pill" onclick="location.reload()">Sign in again</button>';
+  document.body.prepend(el);
 }
 
 // A toast can carry one way back: `undo` is a function, offered as an Undo button for a few seconds.
@@ -147,6 +161,7 @@ function thumbBox(v, q) {
 const kebab = '<button class="ibtn kebab" data-act="menu" aria-label="More actions" title="More actions">' + I.more + '</button>';
 function card(v) {
   CARDS[v.vid] = v;
+  dlMark(v);
   const facts = factLine(v);
   return `<div class="card ${v.watched ? 'seen' : ''}" data-vid="${v.vid}">
     ${thumbBox(v)}
@@ -159,6 +174,7 @@ function card(v) {
 }
 function compact(v) {
   CARDS[v.vid] = v;
+  dlMark(v);
   const facts = factLine(v);
   return `<div class="next ${v.watched ? 'seen' : ''}" data-vid="${v.vid}">
     ${thumbBox(v)}
@@ -401,13 +417,13 @@ function intentGate(box, again) {
         <button class="pill" data-act="intent" data-kind="one">Just this video</button></div></div>`;
 }
 
-// Three ways to play, behind one small interface (time, dur, playing, seek, play, pause, destroy; the two web ones
+// Two ways to play, behind one small interface (time, dur, playing, seek, play, pause, destroy; the two web ones
 // also rate, rates, vol, muted, loaded and, for YouTube, captions, which the control bar below uses):
 // - the phone's own player (window.PTNative, the Android app's Kotlin side): it sits above the page, keeps playing
-//   with the screen off, skips SponsorBlock segments and reports progress to the server itself;
-// - a downloaded file (v.dl), in a plain <video>;
+//   with the screen off, plays the phone's downloads from the file, skips SponsorBlock segments and reports
+//   progress to the server itself;
 // - YouTube's embedded player, for everything else.
-// If one fails the next is tried: native, then the file, then YouTube.
+// If the phone's player fails, YouTube's is tried.
 let ytApi = null, player = null, pctl = null, progTimer = null, sbTimer = null, uiTimer = null, flushProgress = null, nativeOn = null;
 const NATIVE = window.PTNative || null;
 function loadYT() {
@@ -554,30 +570,6 @@ function ytBackend(vid, start, on) {
   }));
 }
 
-function fileBackend(vid, start, on) {
-  $('#yt').outerHTML = `<video id="yt" autoplay playsinline preload="auto" src="/media/${vid}.mp4"></video>`;
-  const el = $('#yt');
-  return new Promise((res, rej) => {
-    el.addEventListener('loadedmetadata', () => {
-      if (start) el.currentTime = start;
-      el.playbackRate = B.speed;
-      res({
-        time: () => el.currentTime, dur: () => el.duration || 0, playing: () => !el.paused && !el.ended,
-        seek: t => { el.currentTime = t; }, play: () => el.play(), pause: () => el.pause(),
-        rate: r => r === undefined ? el.playbackRate : (el.playbackRate = r),
-        vol: x => x === undefined ? el.volume : (el.volume = x),
-        muted: m => m === undefined ? el.muted : (el.muted = m),
-        loaded: () => el.buffered.length && el.duration ? el.buffered.end(el.buffered.length - 1) / el.duration : 0,
-        destroy: () => { el.pause(); el.removeAttribute('src'); el.load(); },
-      });
-    }, { once: true });
-    el.addEventListener('error', () => rej(new Error('the downloaded file would not play')), { once: true });
-    el.addEventListener('play', on.tick);
-    el.addEventListener('pause', on.tick);
-    el.addEventListener('ended', on.ended);
-  });
-}
-
 // The phone's player calls back through window.ptNative(event, data): 'ended' with today's tally, 'error' with why.
 window.ptNative = (ev, data) => { if (nativeOn && nativeOn[ev]) nativeOn[ev](data); };
 function nativeBackend(vid, start, on) {
@@ -642,16 +634,15 @@ async function startPlayer(vid) {
     },
     error: why => {
       if (done || !$('#player') || $('#player') !== box) return;
-      const kind = player && player.native ? 'native' : v.dl && !v.noFile && $('video#yt') ? 'file' : 'yt';
+      const native = player && player.native;
       stopPlayer();
       delete box.dataset.on;
-      if (kind === 'native') { v.noNative = true; toast("This phone's player couldn't open it; trying another way."); return startPlayer(vid); }
-      if (kind === 'file') { v.noFile = true; return startPlayer(vid); }
+      if (native) { v.noNative = true; toast("This phone's player couldn't open it; trying another way."); return startPlayer(vid); }
       if (watch) watch.classList.remove('playing');   // nothing plays: the related list comes back
       box.innerHTML = `<div class="msg"><p>${esc(why)} <a href="https://www.youtube.com/watch?v=${vid}" target="_blank" rel="noopener">Open it on YouTube instead.</a></p></div>`;
     },
   };
-  const make = NATIVE && !v.noNative ? nativeBackend : v.dl && !v.noFile ? fileBackend : ytBackend;
+  const make = NATIVE && !v.noNative ? nativeBackend : ytBackend;
   let p;
   try { p = await make(vid, start, on); } catch (e) {
     if (e.message === 'gone') return;
@@ -865,14 +856,36 @@ async function sponsorWatch(vid, p, ctl) {
   sbTimer = setInterval(tick, 400);
 }
 
-// ---- downloads. The server keeps the files (DL_DIR) and runs the jobs; the desktop's go through yt-dlp, the phone's
-// through its native player. Pills and the Downloads tab follow the jobs by asking /api/downloads every two seconds
-// while one is under way. A removal waits for the toast's Undo to pass before the file is deleted.
+// ---- downloads, on the phone only: the Android app keeps the files and runs the jobs (Downloads.kt), and the page
+// asks it through window.PTNative (downloads(), download(), removeDownload()). The desktop has none. Pills and the
+// Downloads tab follow the jobs by asking the phone every two seconds while one is under way. A removal waits for
+// the toast's Undo to pass before the file is deleted.
 const DLJOBS = {};                  // vid -> {state: queued | running | error, frac, error}
 const DLDEL = new Map();            // vid -> timer of a removal still waiting out its Undo
+let DLSET = new Set();              // vids downloaded on this phone, as of the last look
 let dlPoll = null;
 const fmtSize = b => b >= 1e9 ? trim1(b / 1e9) + ' GB' : Math.max(1, Math.round(b / 1e6)) + ' MB';
+function dlNative() {               // what the phone has: {items: [{vid, title, channel, dur, size, height, ts}], jobs, free}
+  let d = {};
+  try { d = JSON.parse(NATIVE.downloads()); } catch { /* an app from before this: nothing to show */ }
+  d.items = d.items || []; d.jobs = d.jobs || {};
+  DLSET = new Set(d.items.map(i => i.vid));
+  return d;
+}
+function dlMark(v) { if (NATIVE) v.dl = DLSET.has(v.vid) && !DLDEL.has(v.vid); }
+async function dlList() {           // the shape the Downloads tab draws: cards from the server, the phone's notes where it has none
+  const d = dlNative();
+  const vids = [...d.items.map(i => i.vid), ...Object.keys(d.jobs).filter(v => !DLSET.has(v))];
+  let known = {};
+  if (vids.length) try { for (const c of (await api('/cards', { vids })).items) known[c.vid] = c; } catch { /* offline notes only */ }
+  const base = (vid, i) => known[vid] || { vid, title: (i && i.title) || vid, channel: (i && i.channel) || '', dur: i && i.dur, hn: false };
+  const items = d.items.map(i => ({ ...base(i.vid, i), dl: true, size: i.size || 0, height: i.height, dl_ts: i.ts || 0 }));
+  const pending = Object.entries(d.jobs).filter(([vid]) => !DLSET.has(vid)).map(([vid, job]) => ({ ...base(vid), job }));
+  return { items, pending, free: d.free };
+}
 function dlPill(v) {
+  if (!NATIVE) return '';
+  dlMark(v);
   const j = DLJOBS[v.vid];
   let h;
   if (v.dl) h = `<button class="pill on" data-act="dlrm" title="Remove the download">${I.dl}<span class="lbl">Downloaded</span></button>`;
@@ -895,7 +908,7 @@ function dlWatch() {
   if (dlPoll) return;
   dlPoll = setInterval(async () => {
     let d;
-    try { d = await api('/downloads'); } catch { return; }
+    try { d = await dlList(); } catch { return; }
     const before = new Set(Object.keys(DLJOBS));
     for (const k of before) delete DLJOBS[k];
     for (const p of d.pending) DLJOBS[p.vid] = p.job;
@@ -910,8 +923,10 @@ function dlWatch() {
 }
 async function dlStart(vid) {
   if (DLDEL.has(vid)) { clearTimeout(DLDEL.get(vid)); DLDEL.delete(vid); }   // a removal still in its Undo window is off
-  const r = await api('/download/' + vid, {});
-  if (r.state === 'done') { CARDS[vid].dl = true; } else { DLJOBS[vid] = { state: r.state, frac: 0 }; dlWatch(); }
+  const v = CARDS[vid] || { vid };
+  const r = { state: DLSET.has(vid) ? 'done' : 'queued' };
+  if (r.state === 'queued') NATIVE.download(vid, B.dl_quality, JSON.stringify({ title: ttl(v), channel: v.channel || '', dur: v.dur || null, thumb: thumb(v, 'hqdefault') }));
+  if (r.state === 'done') { v.dl = true; } else { DLJOBS[vid] = { state: r.state, frac: 0 }; dlWatch(); }
   dlPaint();
   if (onDownloads()) return route();
   toast(r.state === 'done' ? 'Already downloaded' : 'Downloading. It will play from the file once it is done.');
@@ -919,13 +934,13 @@ async function dlStart(vid) {
 async function dlRemove(vid, running) {
   const v = CARDS[vid] || {};
   if (running) {
-    await api('/download/' + vid, undefined, 'DELETE');
+    NATIVE.removeDownload(vid);
     delete DLJOBS[vid];
     dlPaint();
     if (onDownloads()) route();
     return toast('Download stopped');
   }
-  const gone = () => { DLDEL.delete(vid); api('/download/' + vid, undefined, 'DELETE').catch(fail); };
+  const gone = () => { DLDEL.delete(vid); NATIVE.removeDownload(vid); DLSET.delete(vid); };
   DLDEL.set(vid, setTimeout(gone, 8500));
   v.dl = false;
   dlPaint();
@@ -938,7 +953,7 @@ async function dlRemove(vid, running) {
   });
 }
 function dlFlush() {                // leaving the page: removals still in their Undo window go through now
-  for (const [vid, timer] of DLDEL) { clearTimeout(timer); fetch('/api/download/' + vid, { method: 'DELETE', keepalive: true }); }
+  for (const [vid, timer] of DLDEL) { clearTimeout(timer); NATIVE.removeDownload(vid); }
   DLDEL.clear();
 }
 function renderDownloads(d) {
@@ -951,9 +966,8 @@ function renderDownloads(d) {
         <span class="progress"><i style="width:${Math.round((v.job.frac || 0) * 100)}%"></i></span></div>
       ${v.job.state === 'error' ? '<button class="pill" data-act="dl">Try again</button><button class="pill" data-act="dlstop">Forget it</button>' : '<button class="pill" data-act="dlstop">Stop</button>'}</div>`; }).join('')}</div>`;
   if (d.items.length) {
-    h += `<p class="fine dlsum">${d.items.length} video${d.items.length === 1 ? '' : 's'}, ${fmtSize(total)}${d.free != null ? ` &middot; ${fmtSize(d.free)} free` : ''}. They play from the file, without a connection.</p>
+    h += `<p class="fine dlsum">${d.items.length} video${d.items.length === 1 ? '' : 's'}, ${fmtSize(total)}${d.free != null ? ` &middot; ${fmtSize(d.free)} free` : ''}. They play from the file, without a connection: when the server can't be reached, the app lists them.</p>
       <div id="dlgrid" class="grid">${d.items.map(v => card(v).replace('</div>' + kebab, `<div class="dlmeta">${[v.height ? v.height + 'p' : '', fmtSize(v.size)].filter(Boolean).join(' &middot; ')}
-        ${NATIVE ? '' : `<a class="link" href="/media/${v.vid}.mp4?save=1" download>Save a copy</a>`}
         <button class="link" data-act="dlrm">Remove</button></div></div>${kebab}`)).join('')}</div>`;
   } else if (!d.pending.length) {
     h += '<p class="empty">Nothing downloaded. Use Download on a video\'s page or in the three-dot menu of any card; downloaded videos play from the file, without a connection.</p>';
@@ -1085,9 +1099,9 @@ function dayLabel(when) {
   return d.toLocaleDateString(undefined, d.getFullYear() === now.getFullYear() ? { month: 'long' } : { month: 'long', year: 'numeric' });
 }
 const libraryHead = tab => `<div class="pagehead"><h2>Library</h2></div>
-    <div class="tabs"><a href="#/library" class="${tab ? '' : 'on'}">History</a><a href="#/library/liked" class="${tab === 'liked' ? 'on' : ''}">Liked</a><a href="#/library/downloads" class="${tab === 'downloads' ? 'on' : ''}">Downloads</a></div>`;
+    <div class="tabs"><a href="#/library" class="${tab ? '' : 'on'}">History</a><a href="#/library/liked" class="${tab === 'liked' ? 'on' : ''}">Liked</a>${NATIVE ? `<a href="#/library/downloads" class="${tab === 'downloads' ? 'on' : ''}">Downloads</a>` : ''}</div>`;
 async function pageLibrary(tab) {
-  if (tab === 'downloads') { pageTitle = 'Downloads'; return renderDownloads(await pg('/downloads')); }
+  if (tab === 'downloads' && NATIVE) { pageTitle = 'Downloads'; return renderDownloads(await fresh(dlList())); }
   const liked = tab === 'liked';
   const d = await pg(liked ? '/liked' : '/history');
   pageTitle = liked ? 'Liked' : 'History';
@@ -1169,14 +1183,14 @@ function pageSetup() {
     </details>
     <label class="setting"><span><b>Playback speed</b><span>The speed every video starts at. You can still change it in the player.</span></span>
       <select class="field" data-num="speed" aria-label="Playback speed">${[1, 1.25, 1.5, 1.75, 2].map(v => `<option value="${v}" ${B.speed === v ? 'selected' : ''}>${v === 1 ? 'Normal' : v + '×'}</option>`).join('')}</select></label>
-    <label class="setting"><span><b>Download quality</b><span>The tallest picture a download may have. Higher takes more space: an hour at 720p is about 1 GB.</span></span>
+    ${NATIVE ? `<label class="setting"><span><b>Download quality</b><span>The tallest picture a download may have. Higher takes more space: an hour at 720p is about 1 GB.</span></span>
       <select class="field" data-num="dl_quality" aria-label="Download quality">${[360, 480, 720, 1080].map(v => `<option value="${v}" ${B.dl_quality === v ? 'selected' : ''}>${v}p</option>`).join('')}</select></label>
-    ${NATIVE ? nativeSettings() : ''}
+    ${nativeSettings()}` : ''}
     <label class="setting"><span><b>Keep long uploads off Home</b><span>New videos from channels you follow that run longer than this stay on the Following page and never enter the home page queue. To keep one channel off Home altogether, use the house button next to it on Following.</span></span>
       <select class="field" data-num="home_max_len" aria-label="Longest upload shown on Home">${[[0, 'No limit'], [3600, 'Over 1 hour'], [7200, 'Over 2 hours'], [10800, 'Over 3 hours']].map(([v, t]) => `<option value="${v}" ${B.home_max_len === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
 
     <h3 class="sechead">Bring in your YouTube data</h3>
-    <p class="fine">Watch history, likes, subscriptions and playlists, from a Google Takeout export. You see what is in it before anything changes. Nothing leaves this computer.</p>
+    <p class="fine">Watch history, likes, subscriptions and playlists, from a Google Takeout export. You see what is in it before anything changes. The files go only to your own server.</p>
     <div class="drop" id="todrop">
       <span>Drop the Takeout .zip or folder here, or</span>
       <label class="pill solid">Choose .zip<input type="file" id="tofiles" accept=".zip,.csv,.json,.html" multiple hidden></label>
@@ -1194,7 +1208,7 @@ function pageSetup() {
 
     <h3 class="sechead">YouTube API key</h3>
     <p class="fine">${B.has_key
-      ? `Connected.${B.has_meta < B.total * .99 ? ` ${n(B.has_meta)} of ${n(B.total)} library videos have lengths; <code>pixi run fetch-meta</code> fetches the rest.` : ''}`
+      ? `Connected.${B.has_meta < B.total * .99 ? ` ${n(B.has_meta)} of ${n(B.total)} library videos have lengths; <code>docker compose exec web python fetch_youtube_meta.py</code> on the server fetches the rest.` : ''}`
       : 'Not set. A free key adds video lengths, new uploads from channels you follow, playlists and channels by link, and YouTube results under searches. Everything else works without one.'}</p>
     <details class="howto"><summary>How to get a key</summary>
     <ol class="steps">
@@ -1203,26 +1217,17 @@ function pageSetup() {
       <li><b>APIs &amp; Services &rarr; Library</b>, search <b>YouTube Data API v3</b>, click <b>Enable</b>.</li>
       <li><b>APIs &amp; Services &rarr; Credentials &rarr; Create credentials &rarr; API key</b>. Copy the key.</li>
       <li>Click the new key &rarr; <b>API restrictions &rarr; Restrict key &rarr; YouTube Data API v3</b> &rarr; Save.</li>
-      <li>Store it in your login keyring (it prompts for the key, so it stays out of files and shell history):
-        <pre>secret-tool store --label="PersonalTube YouTube API key" service personaltube name YOUTUBE_API_KEY
-pixi run fetch-meta     # once: durations for every video, ~130 quota units
-pixi run start          # restart the app; it reads the key from the keyring</pre></li>
+      <li>Put it in the server's <code>~/personaltube/.env</code> as <code>YOUTUBE_API_KEY=…</code>, then in <code>~/personaltube</code> there:
+        <pre>docker compose up -d                                  # restart with the key
+docker compose exec web python fetch_youtube_meta.py  # once: durations for every video, ~130 quota units</pre></li>
+      <li>For the local copy on the laptop (<code>pixi run start</code>), keep it in the login keyring instead:
+        <pre>secret-tool store --label="PersonalTube YouTube API key" service personaltube name YOUTUBE_API_KEY</pre></li>
     </ol>
     <p class="fine">Free quota is 10,000 units a day. Checking uploads costs about 2 units per followed channel, twice a day at most.
-      Re-run <code>pixi run fetch-meta --refresh</code> every few months to keep durations and deletions current.</p></details>
-
-    <h3 class="sechead">Other devices</h3>
-    <p class="fine" id="syncinfo">What you do here is written to the <code>sync</code> folder, and what other devices write there is taken in.</p>
+      Re-run the fetch with <code>--refresh</code> every few months to keep durations and deletions current.</p></details>
 
     <h3 class="sechead">Keyboard</h3>
     <p class="fine">Press <code>?</code> anywhere for the list of shortcuts.</p></div>`);
-  api('/sync').then(d => {
-    const el = $('#syncinfo');
-    if (!el) return;
-    const seen = d.others.map(o => `<code>${esc(o.dev)}</code> (last change taken in ${esc(new Date(o.ts * 1000).toLocaleString())})`).join(', ');
-    el.innerHTML = `What you do here is written to <code>${esc(d.folder)}</code> as <code>${esc(d.dev)}.jsonl</code>, and what other devices write there is taken in. Let Syncthing share that folder; each device keeps its own state file outside it. `
-      + (d.error ? `<b>The folder could not be used: ${esc(d.error)}</b>` : d.others.length ? `Seen so far: ${seen}.` : 'No other device has written there yet.');
-  }).catch(() => {});
 }
 
 // The last seven days, laid out for you to judge rather than to keep you going.
@@ -1271,6 +1276,7 @@ async function route() {
   const my = ++routeSeq;
   stopPlayer();
   closePopup();
+  if (NATIVE) dlNative();   // what is downloaded on this phone, for the cards about to be drawn
   pageTitle = '';
   const slow = setTimeout(() => document.body.classList.add('loading'), 150);   // a thin bar, only when a page is slow to arrive
   document.body.classList.remove('drawer');
@@ -1411,7 +1417,7 @@ function menuPopup(vid, anchor, host) {
     <button class="mi" data-act="seen">${I.check}<span>${seenTitle(on)}</span></button>
     <button class="mi" data-act="later">${I.clock}<span>${laterTitle(!!(CARDS[vid] && CARDS[vid].later))}</span></button>
     <button class="mi" data-act="list">${I.save}<span>Save to playlist</span></button>
-    ${CARDS[vid] && CARDS[vid].dl ? `<button class="mi" data-act="dlrm">${I.dl}<span>Remove the download</span></button>`
+    ${!NATIVE ? '' : CARDS[vid] && CARDS[vid].dl ? `<button class="mi" data-act="dlrm">${I.dl}<span>Remove the download</span></button>`
       : DLJOBS[vid] && DLJOBS[vid].state !== 'error' ? '' : `<button class="mi" data-act="dl">${I.dl}<span>Download</span></button>`}
     ${nextIn ? `<button class="mi" data-act="plpin" data-id="${nextIn.playlist}" data-q="${nextIn.pin ? 1 : 0}" data-name="${esc(nextIn.text.replace(/^Next in: /, ''))}">${I.pin}<span>${nextIn.pin ? 'Unpin this playlist from Home' : 'Pin this playlist to Home'}</span></button>
       <button class="mi" data-act="plquiet" data-id="${nextIn.playlist}" data-q="0" data-name="${esc(nextIn.text.replace(/^Next in: /, ''))}">${I.home}<span>Keep this playlist off Home</span></button>` : ''}
@@ -2007,11 +2013,11 @@ window.addEventListener('hashchange', async () => {
 (async () => {
   try {
     await reboot();
-    api('/downloads').then(d => {   // downloads left running by an earlier visit
-      for (const p of d.pending) DLJOBS[p.vid] = p.job;
-      dlPaint();
-      if (d.pending.some(p => p.job.state !== 'error')) dlWatch();
-    }).catch(() => {});
+    if (NATIVE) {                   // downloads left running by an earlier visit
+      const d = dlNative();
+      Object.assign(DLJOBS, d.jobs);
+      if (Object.values(d.jobs).some(j => j.state !== 'error')) dlWatch();
+    }
     await route();
   } catch (e) { main(`<p class="note err">Could not reach the PersonalTube server: ${esc(e.message)}</p>`); }
 })();

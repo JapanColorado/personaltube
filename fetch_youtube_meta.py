@@ -18,7 +18,7 @@ from pathlib import Path
 import ytkey
 
 ROOT = Path(__file__).parent
-OUT = ROOT / "youtube_meta.jsonl"
+OUT = Path(os.environ.get("PT_DATA") or ROOT) / "youtube_meta.jsonl"  # where server.py reads it
 
 ytkey.load()  # env var, else the login keyring
 key = os.environ.get("YOUTUBE_API_KEY")

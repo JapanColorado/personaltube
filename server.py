@@ -1,4 +1,6 @@
-"""PersonalTube: a local, personal video front page that works for the viewer.  Run with:  pixi run start"""
+"""PersonalTube: a personal video front page that works for the viewer.  Run with:  pixi run start
+
+The live copy runs on the VPS behind Cloudflare Access (compose.yml); `pixi run start` runs a local one to work on."""
 import copy
 import csv
 import difflib
@@ -10,7 +12,6 @@ import math
 import os
 import re
 import secrets
-import shutil
 import sqlite3
 import threading
 import time
@@ -23,25 +24,26 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import access
 import numpy as np
-import sync
 import uvicorn
 import ytkey
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
-ytkey.load()  # env var, else the login keyring
+ytkey.load()  # env var, else (on the laptop) the login keyring
 ROOT = Path(__file__).parent
-DB = Path(os.environ.get("PT_STATE") or ROOT / "state.db")  # each device keeps its own; see sync.py
-SYNC_DIR = Path(os.environ.get("PT_SYNC") or ROOT / "sync")  # the change logs that Syncthing carries between devices
-DL_DIR = Path(os.environ.get("PT_DOWNLOADS") or ROOT / "downloads")  # per device, never synced; see "Downloads"
-META_FILE = ROOT / "youtube_meta.jsonl"
-PORT = 8765  # fixed on purpose: tooling outside this repository depends on this exact origin (see CLAUDE.md)
+DATA = Path(os.environ.get("PT_DATA") or ROOT)  # the user's state and the YouTube metadata cache; /app/data on the server
+DB = DATA / "state.db"
+META_FILE = DATA / "youtube_meta.jsonl"
+PORT = int(os.environ.get("PT_PORT") or 8780)  # the local copy (not 8765: AnkiConnect has that one)
 
 if __name__ == "__main__":
-    # The launcher. uvicorn imports this file again as "server" in a worker process and restarts that worker
-    # whenever a .py file here changes, so the launcher itself stops before the dataset loads.
+    # The launcher for working on the code. uvicorn imports this file again as "server" in a worker process and
+    # restarts that worker whenever a .py file here changes, so the launcher itself stops before the dataset loads.
+    # The server's container runs uvicorn directly, without reload (Dockerfile).
     print(f"\n  PersonalTube is at  http://127.0.0.1:{PORT}  (restarts itself when the code changes)\n")
     # (not the Python files of the pixi environment and of Android builds: a build must not restart the server)
     uvicorn.run("server:app", host="127.0.0.1", port=PORT, log_level="warning", reload=True, reload_dirs=[str(ROOT)],
@@ -237,6 +239,17 @@ create table if not exists sponsor(vid text primary key, segs text, ts real);
 """
 
 
+def report_time(payload):
+    """When a player's report happened: its "at" (unix seconds), which the phone sends with reports it kept while
+    the server was out of reach, else now. Never in the future, and not more than 30 days back."""
+    now = time.time()
+    try:
+        at = float(payload.get("at") or now)
+    except (TypeError, ValueError):
+        return now
+    return min(max(at, now - 30 * 86400), now)
+
+
 @contextmanager
 def db():
     c = sqlite3.connect(DB, timeout=10)
@@ -248,6 +261,7 @@ def db():
         c.close()
 
 
+DATA.mkdir(parents=True, exist_ok=True)
 with db() as _c:
     _c.executescript(SCHEMA)
     if "views" not in {r[1] for r in _c.execute("pragma table_info(extra)")}:
@@ -264,17 +278,16 @@ with db() as _c:
     for _t in ("watched", "ratings"):  # src='takeout' marks rows that came from a Takeout import, so it can be undone
         if "src" not in {r[1] for r in _c.execute(f"pragma table_info({_t})")}:
             _c.execute(f"alter table {_t} add column src text")
-
-
-# Changes to the user's tables are written to SYNC_DIR and those of other devices are taken in (sync.py). Of kv,
-# only the settings and the things both devices must agree on are shared; timers and caches stay local.
-SYNC = sync.Sync(DB, SYNC_DIR, kv_keys=(*SETTINGS, "home_max_len", "watch_later", "speed", "dl_quality"),
-                 kv_prefixes=("reshuffle:", "sb:"))
-SYNC.start()
+    # Until December 2026 each device kept its own state.db and sync.py carried changes between them through
+    # Syncthing. There is one state.db now, on the server; drop what sync.py left in it.
+    for (_name,) in _c.execute("select name from sqlite_master where type='trigger' and name like 'sync\\_%' escape '\\'").fetchall():
+        _c.execute(f"drop trigger {_name}")
+    for _t in ("sync_ctl", "sync_out", "sync_seen", "sync_in"):
+        _c.execute(f"drop table if exists {_t}")
 
 
 def new_pid():
-    """A playlist id that no other device will hand out too (a plain counter would, and sync would merge the two)."""
+    """A random playlist id (from when two devices handed out ids independently; kept so old ids stay valid)."""
     return secrets.randbelow(2 ** 40) + 2 ** 20
 
 
@@ -317,7 +330,6 @@ class State:
         self.speed = to_float(kv_get(c, "speed"), 1)
         self.dl_quality = to_int(kv_get(c, "dl_quality")) or 720
         self.sb = {k: kv_get(c, "sb:" + k, d[1]) for k, d in SB_CATS.items()}  # category -> skip / ask / off
-        self.downloads = downloaded()
         self.topics = {r[0]: r[1] for r in c.execute("select id, w from topics")}  # area or category id -> 1 more, -1 less
         self.in_pl = {}  # vid -> (id, name) of the oldest playlist that holds it
         for r in c.execute("select i.vid, p.id, p.name from items i join playlists p on p.id=i.playlist_id "
@@ -365,9 +377,7 @@ def snapshot(c):
         ver = _snap_watch.execute("pragma data_version").fetchone()[0]
         if _snap[0] != ver or time.time() - _snap[1] > 60:
             _snap = (ver, time.time(), State(c))
-        st = copy.copy(_snap[2])
-    st.downloads = downloaded()  # files, not rows: state.db does not say when one arrives
-    return st
+        return copy.copy(_snap[2])
 
 
 def card(vid, st):
@@ -391,8 +401,6 @@ def card(vid, st):
         d["frac"] = round(pr["pos"] / pr["dur"], 3) if pr["dur"] else 0
     if vid in st.da:
         d["da"] = st.da[vid]
-    if vid in st.downloads:
-        d["dl"] = True
     return d
 
 
@@ -785,6 +793,17 @@ def build_mix(c, area="", cat="", length="", types=None):
 # ---------------------------------------------------------------- API
 
 app = FastAPI(title="PersonalTube")
+
+
+@app.middleware("http")
+async def cloudflare_access(request: Request, call_next):
+    """On the server, every request must carry a valid Cloudflare Access token (access.py); off on the laptop."""
+    why = await run_in_threadpool(access.check, request.headers)  # fetching Cloudflare's keys must not block the loop
+    if why:
+        return JSONResponse({"detail": "Refused: " + why}, status_code=403)
+    return await call_next(request)
+
+
 # what /api/boot says about the library itself, counted once: videos per area and category, content types by frequency
 AREA_N = Counter(a for v in VIDEOS for a in {x["area"] for x in v["categories"]})
 CAT_N = Counter(x["id"] for v in VIDEOS for x in v["categories"])
@@ -831,12 +850,6 @@ def mix(area: str = "", cat: str = "", len: str = "", type: str = ""):
     maybe_refresh_in_background()
     with db() as c:
         return build_mix(c, area, cat, len, split_types(type))
-
-
-@app.get("/api/sync")
-def sync_status():
-    SYNC.run_once()
-    return SYNC.status()
 
 
 @app.post("/api/reshuffle")
@@ -989,7 +1002,6 @@ def forget_old_searches(c):
         gone -= set(json.loads(r[0]))
     for t in ("items", "watched", "ratings", "hidden", "progress"):
         gone -= {r[0] for r in c.execute(f"select vid from {t}")}
-    gone -= downloaded()
     c.executemany("delete from extra where vid=? and upload=0", [(v,) for v in gone])
     c.execute("delete from descs where vid not in (select vid from extra)")
 
@@ -1097,10 +1109,11 @@ def video(vid: str, pl: int | None = None):
 
 @app.post("/api/watched/{vid}")
 def set_watched(vid: str, payload: dict = Body(default={})):
+    at = report_time(payload)
     with db() as c:
         if payload.get("watched", True):
-            c.execute("insert or ignore into watched(vid, ts) values(?, ?)", (vid, time.time()))
-            c.execute("delete from progress where vid=?", (vid,))
+            c.execute("insert or ignore into watched(vid, ts) values(?, ?)", (vid, at))
+            c.execute("delete from progress where vid=? and ts <= ?", (vid, at))
         else:
             c.execute("delete from watched where vid=?", (vid,))
         return {"watched": sum(r[0] in V for r in c.execute("select vid from watched"))}
@@ -1109,7 +1122,10 @@ def set_watched(vid: str, payload: dict = Body(default={})):
 @app.post("/api/progress/{vid}")
 def set_progress(vid: str, payload: dict = Body(default={})):
     """Called by the player every few seconds: where playback is (to resume, and for "Continue watching") and
-    how many seconds were actually played since the last call (for today's tally and the weekly review)."""
+    how many seconds were actually played since the last call (for today's tally and the weekly review). A report
+    kept back by the phone while offline carries "at": its seconds count for that day, and it does not move a
+    position that a later report has set."""
+    at = report_time(payload)
     try:
         pos, dur = float(payload.get("pos") or 0), float(payload.get("dur") or 0)
         played = min(max(float(payload.get("played") or 0), 0.0), 120.0)
@@ -1118,12 +1134,13 @@ def set_progress(vid: str, payload: dict = Body(default={})):
     with db() as c:
         if dur and 30 < pos < dur * 0.9:
             c.execute("insert into progress(vid, pos, dur, ts) values(?,?,?,?) on conflict(vid) do update set "
-                      "pos=excluded.pos, dur=excluded.dur, ts=excluded.ts", (vid, pos, dur, time.time()))
+                      "pos=excluded.pos, dur=excluded.dur, ts=excluded.ts where excluded.ts >= progress.ts",
+                      (vid, pos, dur, at))
         else:
-            c.execute("delete from progress where vid=?", (vid,))
+            c.execute("delete from progress where vid=? and ts <= ?", (vid, at))
         if played:
             c.execute("insert into watchlog(day, vid, secs) values(?,?,?) on conflict(day, vid) do update set "
-                      "secs=secs+excluded.secs", (date.today().isoformat(), vid, played))
+                      "secs=secs+excluded.secs", (date.fromtimestamp(at).isoformat(), vid, played))
         return today_tally(c)
 
 
@@ -1318,7 +1335,7 @@ def dearrow(payload: dict = Body(...)):
 
 
 # ---- SponsorBlock: crowdsourced segments (sponsor reads, intros, reminders to subscribe) that the player skips or
-# offers to skip. Asked by hash prefix like DeArrow, cached in `sponsor` (per device, not synced), nothing submitted.
+# offers to skip. Asked by hash prefix like DeArrow, cached in `sponsor`, nothing submitted.
 
 def sb_lookup(vid):
     """The video's skip segments, best first as SponsorBlock sends them. None means it could not be reached."""
@@ -1364,245 +1381,17 @@ def sponsor(vid: str):
                      for g in segs if acts.get(g["cat"]) in ("skip", "ask")]}
 
 
-# ---- Downloads: a video saved as DL_DIR/<vid>.mp4 plays from that file, offline too. Each device downloads for
-# itself and nothing is synced: the desktop with yt-dlp (ffmpeg joins picture and sound, deno answers YouTube's
-# script challenges), the phone with its native player's extractor through NATIVE, which the Android app's
-# ptboot.py sets. <vid>.json beside the file keeps what the Downloads list shows even if the video is forgotten.
+# ---- Downloads live on the phone (android/Downloads.kt), which the page asks through window.PTNative. The server
+# only keeps the quality setting (dl_quality) and builds the cards of the downloaded videos (/api/cards).
 
-NATIVE = None  # on the phone: the app's Kotlin side, with download(vid, quality), cancel(vid) and jobs() -> JSON
-DL_JOBS = {}   # vid -> {"state": "queued" | "running" | "error", "frac": 0..1, "error": text}; the desktop's own
-DL_QUEUE = []
-DL_LOCK = threading.Lock()
-DL_WORKER = None
-
-
-def downloaded():
-    try:
-        return {p.stem for p in DL_DIR.glob("*.mp4") if YT_VID.fullmatch(p.stem)}
-    except OSError:
-        return set()
-
-
-def dl_jobs():
-    if NATIVE is not None:
-        try:
-            return json.loads(str(NATIVE.jobs()))
-        except Exception:  # noqa: BLE001 - the native side is outside our control; no jobs is a safe answer
-            return {}
-    with DL_LOCK:
-        return {v: {k: j[k] for k in ("state", "frac", "error") if k in j} for v, j in DL_JOBS.items()}
-
-
-def ytdlp_download(vid, quality, job):
-    import yt_dlp  # desktop only: the phone downloads natively (and has no ffmpeg)
-    tmp = DL_DIR / ".part"
-    tmp.mkdir(parents=True, exist_ok=True)
-    seen = []  # the streams in the order they download (picture, then sound)
-
-    def hook(d):
-        if job.get("cancel"):
-            raise yt_dlp.utils.DownloadCancelled("cancelled")
-        if d.get("status") != "downloading":
-            return
-        if d.get("filename") not in seen:
-            seen.append(d.get("filename"))
-        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-        part = min(d.get("downloaded_bytes", 0) / total, 1) if total else 0
-        job["frac"] = round(min((len(seen) - 1 + part) / job.get("parts", 1), 0.99), 3)
-
-    q = int(quality)
-    opts = {"format": f"bv*[height<={q}][vcodec^=avc1]+ba[ext=m4a]/b[height<={q}][ext=mp4]/bv*[height<={q}]+ba/b[height<={q}]/b",
-            "merge_output_format": "mp4", "outtmpl": str(tmp / "%(id)s.%(ext)s"), "noplaylist": True,
-            "quiet": True, "no_warnings": True, "noprogress": True, "progress_hooks": [hook]}
-    with yt_dlp.YoutubeDL(opts) as y:
-        info = y.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
-        job["parts"] = len(info.get("requested_formats") or [None])
-        y.process_info(info)
-    out = tmp / f"{vid}.mp4"
-    if not out.is_file():
-        raise RuntimeError("yt-dlp finished without writing the file")
-    os.replace(out, DL_DIR / f"{vid}.mp4")
-    return info.get("height")
-
-
-def dl_worker():
-    while True:
-        with DL_LOCK:
-            if not DL_QUEUE:
-                return
-            vid, quality = DL_QUEUE.pop(0)
-            job = DL_JOBS.get(vid)
-            if not job or job.get("cancel"):
-                DL_JOBS.pop(vid, None)
-                continue
-            job["state"] = "running"
-        try:
-            height = ytdlp_download(vid, quality, job)
-            meta = DL_DIR / f"{vid}.json"
-            info = json.loads(meta.read_text()) if meta.is_file() else {}
-            meta.write_text(json.dumps(dict(info, height=height, ts=time.time())))
-            with DL_LOCK:
-                DL_JOBS.pop(vid, None)
-        except Exception as e:  # noqa: BLE001 - yt-dlp raises many kinds; the message goes to the Downloads list
-            with DL_LOCK:
-                if job.get("cancel"):
-                    DL_JOBS.pop(vid, None)
-                    for f in (DL_DIR / ".part").glob(f"{vid}.*"):  # a failed one keeps its pieces, to go on from
-                        f.unlink(missing_ok=True)
-                else:
-                    job.update(state="error", error=re.sub(r"^ERROR:\s*(\[\w+\]\s*\S+:\s*)?", "", str(e))[:300])
-
-
-@app.post("/api/download/{vid}")
-def download_start(vid: str):
-    global DL_WORKER
+@app.post("/api/cards")
+def cards(payload: dict = Body(default={})):
+    """Cards of the given videos, for those still known here; the phone fills in the rest from its own notes."""
     load_meta()
     with db() as c:
         st = snapshot(c)
-    if not st.available(vid):
-        raise HTTPException(404, "No such video")
-    if vid in st.downloads:
-        return {"state": "done"}
-    d = card(vid, st)
-    DL_DIR.mkdir(parents=True, exist_ok=True)
-    meta = json.dumps({"title": d["title"], "channel": d["channel"], "dur": d["dur"]})
-    if NATIVE is not None:
-        (DL_DIR / f"{vid}.json").write_text(meta)
-        NATIVE.download(vid, st.dl_quality)
-        return {"state": "queued"}
-    with DL_LOCK:
-        j = DL_JOBS.get(vid)
-        if j and j["state"] in ("queued", "running") and not j.get("cancel"):
-            return {"state": j["state"]}
-        DL_JOBS[vid] = {"state": "queued", "frac": 0.0}
-        (DL_DIR / f"{vid}.json").write_text(meta)  # with the job, so dl_sweep() never sees one without the other
-        DL_QUEUE.append((vid, st.dl_quality))
-        if not (DL_WORKER and DL_WORKER.is_alive()):
-            DL_WORKER = threading.Thread(target=dl_worker, daemon=True, name="downloads")
-            DL_WORKER.start()
-    return {"state": "queued"}
-
-
-@app.delete("/api/download/{vid}")
-def download_remove(vid: str):
-    """Stops a download that is under way, or deletes a finished one."""
-    if not YT_VID.fullmatch(vid):
-        raise HTTPException(404, "No such video")
-    if NATIVE is not None:
-        NATIVE.cancel(vid)
-    with DL_LOCK:
-        j = DL_JOBS.get(vid)
-        if j:
-            j["cancel"] = True
-            if j["state"] != "running":
-                DL_JOBS.pop(vid, None)
-        DL_QUEUE[:] = [x for x in DL_QUEUE if x[0] != vid]
-    for f in (DL_DIR / f"{vid}.mp4", DL_DIR / f"{vid}.json"):
-        f.unlink(missing_ok=True)
-    return {"ok": True}
-
-
-def dl_sweep():
-    """Desktop: drop what failed or interrupted downloads left behind. Jobs live in memory, so after a restart
-    nothing else remembers their <vid>.json and their pieces in .part (the phone clears its own, Downloads.kt)."""
-    with DL_LOCK:
-        for f in [*DL_DIR.glob("*.json"), *(DL_DIR / ".part").glob("*")]:
-            vid = f.name.split(".")[0]
-            if vid not in DL_JOBS and (f.parent != DL_DIR or not (DL_DIR / f"{vid}.mp4").is_file()):
-                f.unlink(missing_ok=True)
-
-
-@app.get("/api/downloads")
-def downloads():
-    load_meta()
-    if NATIVE is None:
-        try:
-            dl_sweep()
-        except OSError:
-            pass
-    with db() as c:
-        st = snapshot(c)
-    jobs = dl_jobs()
-
-    def info(vid):
-        try:
-            return json.loads((DL_DIR / f"{vid}.json").read_text())
-        except (OSError, ValueError):
-            return {}
-
-    def entry(vid):
-        i = info(vid)
-        if st.available(vid) or vid in V:
-            return card(vid, st), i
-        return {"vid": vid, "title": i.get("title") or vid, "channel": i.get("channel") or "", "dur": i.get("dur"),
-                "hn": False}, i
-
-    items = []
-    for vid in st.downloads:
-        d, i = entry(vid)
-        f = DL_DIR / f"{vid}.mp4"
-        try:
-            size, mtime = f.stat().st_size, f.stat().st_mtime
-        except OSError:
-            continue
-        d.update(dl=True, size=size, height=i.get("height"), dl_ts=i.get("ts") or mtime)
-        items.append(d)
-    items.sort(key=lambda d: -d["dl_ts"])
-    pending = []
-    for vid, j in jobs.items():
-        if vid not in st.downloads:
-            d, _ = entry(vid)
-            pending.append(dict(d, job=j))
-    return {"items": items, "pending": pending, "free": dl_free()}
-
-
-def dl_free():
-    try:
-        DL_DIR.mkdir(parents=True, exist_ok=True)
-        return shutil.disk_usage(DL_DIR).free
-    except OSError:
-        return None
-
-
-@app.get("/media/{vid}.mp4")
-def media(vid: str, request: Request, save: int = 0):
-    """A downloaded video, with byte ranges so the player can seek. `save=1` hands it over as a file to keep."""
-    f = DL_DIR / f"{vid}.mp4"
-    if not YT_VID.fullmatch(vid) or not f.is_file():
-        raise HTTPException(404, "Not downloaded")
-    size = f.stat().st_size
-    start, end, status = 0, size - 1, 200
-    m = re.fullmatch(r"bytes=(\d*)-(\d*)", request.headers.get("range", "").strip())
-    if m and (m[1] or m[2]):
-        if m[1]:
-            start, end = int(m[1]), min(int(m[2]) if m[2] else size - 1, size - 1)
-        else:
-            start = max(0, size - int(m[2]))
-        if start > end:
-            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
-        status = 206
-
-    def body():
-        with open(f, "rb") as fh:
-            fh.seek(start)
-            left = end - start + 1
-            while left > 0:
-                chunk = fh.read(min(1 << 20, left))
-                if not chunk:
-                    break
-                left -= len(chunk)
-                yield chunk
-    headers = {"Accept-Ranges": "bytes", "Content-Length": str(end - start + 1), "Cache-Control": "no-cache"}
-    if status == 206:
-        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-    if save:
-        try:
-            title = json.loads((DL_DIR / f"{vid}.json").read_text()).get("title") or vid
-        except (OSError, ValueError):
-            title = vid
-        name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", title).strip()[:120] or vid
-        headers["Content-Disposition"] = f"attachment; filename=\"{vid}.mp4\"; filename*=UTF-8''{urllib.parse.quote(name + '.mp4')}"
-    return StreamingResponse(body(), status_code=status, media_type="video/mp4", headers=headers)
+    vids = [v for v in payload.get("vids") or [] if isinstance(v, str)][:500]
+    return {"items": [card(v, st) for v in vids if st.available(v) or v in V]}
 
 
 @app.get("/api/history")
@@ -2221,7 +2010,7 @@ def takeout_import(payload: dict = Body(...)):
             out["watched"] = c.execute("select count(*) from watched").fetchone()[0] - before
         if payload.get("likes") and likes:
             now = time.time()
-            before = c.execute("select count(*) from ratings").fetchone()[0]  # not total_changes: it counts the sync triggers' rows too
+            before = c.execute("select count(*) from ratings").fetchone()[0]
             c.executemany("insert or ignore into ratings(vid, rating, ts, src) values(?,1,?,'takeout')",
                           [(v, now - i) for i, v in enumerate(likes)])
             out["liked"] = c.execute("select count(*) from ratings").fetchone()[0] - before
