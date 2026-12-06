@@ -15,6 +15,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,7 +26,6 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import access
-import numpy as np
 import uvicorn
 import ytkey
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -35,14 +35,14 @@ from starlette.concurrency import run_in_threadpool
 
 ytkey.load()  # env var, else (on the laptop) the login keyring
 ROOT = Path(__file__).parent
-DATA = Path(os.environ.get("PT_DATA") or ROOT)  # the user's state and the YouTube metadata cache; /app/data on the server
+DATA = Path(os.environ.get("PT_DATA") or ROOT)  # the user's state; /app/data on the server
 DB = DATA / "state.db"
-META_FILE = DATA / "youtube_meta.jsonl"
+OLD_META = DATA / "youtube_meta.jsonl"  # left by the old video library; read once by migrate_library()
 PORT = int(os.environ.get("PT_PORT") or 8780)  # the local copy (not 8765: AnkiConnect has that one)
 
 if __name__ == "__main__":
     # The launcher for working on the code. uvicorn imports this file again as "server" in a worker process and
-    # restarts that worker whenever a .py file here changes, so the launcher itself stops before the dataset loads.
+    # restarts that worker whenever a .py file here changes, so the launcher itself stops here.
     # The server's container runs uvicorn directly, without reload (Dockerfile).
     print(f"\n  PersonalTube is at  http://127.0.0.1:{PORT}  (restarts itself when the code changes)\n")
     # (not the Python files of the pixi environment and of Android builds: a build must not restart the server)
@@ -50,25 +50,26 @@ if __name__ == "__main__":
                 reload_excludes=[str(ROOT / d) for d in (".pixi", "android") if (ROOT / d).is_dir()])
     raise SystemExit
 
-# Content types in the daily mix by default (interviews, podcasts and news are filter-only).
-DEFAULT_TYPES = {"talk", "lecture", "course", "tutorial", "explainer", "documentary",
-                 "demo", "comedy", "music", "commentary", "other"}
-HOME_CONTINUE, HOME_PLAYLISTS, HOME_UPLOADS = 2, 3, 3   # home page, at most: started videos, then "your queue"
-HOME_PICKS, HOME_BRANCH = 7, 3                          # then suggestions near your taste, and a few far from it
+HOME_CONTINUE, HOME_PLAYLISTS, HOME_UPLOADS = 2, 3, 4  # home page, at most: started videos, then "your queue"
+HOME_CATALOG, HOME_SUGGEST = 5, 2  # then older videos of followed channels, and a few from channels you might like
 CONTINUE_HALF_LIFE = 3    # days: a video started this long ago is on Home every other day, and fades from there
-BRANCH_MAX_AFFINITY = 0.05  # "branch out" only offers videos the taste model does not already lean towards
-MIN_UPLOAD_SECONDS = 180  # skip Shorts / tiny clips from followed channels
-NEW_DAYS = 14             # uploads this recent get the NEW! badge
+MIN_UPLOAD_SECONDS = 180  # skip Shorts / tiny clips
+NEW_DAYS = 14             # uploads this recent get the "new" badge
+RECENT_DAYS = 60          # an upload of a followed channel newer than this is in "uploads" on Home; older ones are its back catalog
+CATALOG_MAX = 500         # how far back a followed channel's uploads are listed, newest first (about 20 quota units)
+CATALOG_EVERY = 30 * 86400  # how often that list is read again; new uploads arrive through the feeds in between
+SUGGEST_EVERY = 7 * 86400   # how often featured channels and the suggested channels' uploads are looked at again
+SUGGEST_CHANNELS = 16     # the suggested channels kept, with their latest uploads
+SUGGEST_VIDEOS = 6        # uploads kept of each
+SAVED_MAX = 6             # the most a suggestion scores from videos of it the user saved or watched
+SUGGEST_MIN = 2           # the least a suggestion must score: one followed channel featuring it, or two saved videos
 LEN_BUCKETS = {"short": (0, 20 * 60), "medium": (20 * 60, 60 * 60), "long": (60 * 60, 10 ** 9)}
 # on/off switches kept in kv as "1"/"0", with the value used until the user first touches one
 SETTINGS = {"hide_watched": False, "dearrow": True, "calm": True, "ask_intent": True, "sponsorblock": True, "captions": False}
-WATCH_WEIGHT = 0.35       # a watched-but-unrated video counts this much of a like when judging taste
-TASTE_PULL = 3.0          # mix weight is multiplied by exp(TASTE_PULL * affinity), clipped to 0.2..15
 DEARROW_TTL = 7 * 86400   # re-ask DeArrow for a video's title/frame after this long
 YT_SEARCH_FRESH = 86400   # a repeated search reuses YouTube's answer for a day (each real search costs 100 quota units)
 YT_SEARCH_KEEP = 30 * 86400  # after this long a search and the results nobody touched are forgotten
 YT_SEARCH_SHOW = 24
-TOPIC_MORE, TOPIC_LESS = 4.0, 0.1  # mix weight of a topic the user asked for more of / less of
 HOME_MAX_LEN_CHOICES = (0, 3600, 7200, 10800)  # "uploads longer than this stay off the home page"; 0 is no limit
 SPEED_CHOICES = (1, 1.25, 1.5, 1.75, 2)  # the playback speed every video starts at
 DL_QUALITY_CHOICES = (360, 480, 720, 1080)  # the tallest picture a download may have
@@ -83,40 +84,15 @@ SB_TTL = 86400  # segments are added while a video is new, so ask SponsorBlock a
 SB_KEEP = 30 * 86400  # an older answer still serves when SponsorBlock cannot be reached; after this long it is dropped
 UA = "Mozilla/5.0 (compatible; local-video-app)"
 
-# ---------------------------------------------------------------- dataset
-
-VIDEOS = [json.loads(line) for line in open(ROOT / "videos.jsonl", encoding="utf-8")]
-V = {v["vid"]: v for v in VIDEOS}
-TAXONOMY = json.load(open(ROOT / "taxonomy.json", encoding="utf-8"))
-
-DUPES = set()  # re-uploads of the same talk: keep the best-scored copy
-_seen = set()
-for _v in VIDEOS:
-    _k = re.sub(r"[^a-z0-9]+", " ", _v["title"].lower()).strip()
-    if len(_k) > 12 and _k in _seen:
-        DUPES.add(_v["vid"])
-    _seen.add(_k)
-
 
 def words(s):
     return re.findall(r"\w+", (s or "").casefold())
 
 
 # Search matches whole words and word beginnings ("rust" finds Rust and rustc, not "trust"), and ranks by where
-# the words were found: title, then channel, then topic and tags. WORDS holds those three word sets per video and
-# the title as one normalised string (for the bonus when the query appears in it as a phrase).
-BY_CHANNEL = defaultdict(list)
-WORDS, BLOB, VOCAB = {}, {}, Counter()
-SCORE_MAX = max(_v["score"] for _v in VIDEOS) or 1
-for _v in VIDEOS:
-    BY_CHANNEL[_v["channel"]].append(_v["vid"])
-    _t, _ch = words(_v["title"]), words(_v["channel"])
-    _o = words(" ".join([_v.get("primary_topic") or "", " ".join(_v.get("tags") or []),
-                         " ".join(c["name"] for c in _v["categories"])]))
-    WORDS[_v["vid"]] = (frozenset(_t), frozenset(_ch), frozenset(_o), " ".join(_t))
-    BLOB[_v["vid"]] = " ".join(_t + _ch + _o)   # quick pre-check: a word that matches is a substring of this
-    VOCAB.update(set(_t + _ch + _o))
-FIELD_WEIGHT = (3.0, 2.0, 1.0)
+# the words were found: title, then channel. The fields are the two word sets and the title as one normalised
+# string (for the bonus when the query appears in it as a phrase).
+FIELD_WEIGHT = (3.0, 2.0)
 
 
 def relevance(toks, fields):
@@ -132,38 +108,9 @@ def relevance(toks, fields):
         if not best:
             return 0.0
         total += best
-    if len(toks) > 1 and " ".join(toks) in fields[3]:
+    if len(toks) > 1 and " ".join(toks) in fields[2]:
         total += 2.0
     return total
-
-
-RELATED = {}
-for _line in open(ROOT / "related.jsonl", encoding="utf-8"):
-    _r = json.loads(_line)
-    RELATED[_r["vid"]] = [x["vid"] for x in _r["related"]]
-
-# Embeddings drive the recommendations: cosine similarity, rescaled so that 0 is about the closest 10% of
-# pairs and 1 the closest 0.03% (measured on this dataset: mean 0.53, p90 0.61, p99.9 0.78). Videos here are
-# all fairly alike (tech-heavy), so anything less similar than that says nothing about taste.
-EMB = np.load(ROOT / "embeddings.npy").astype(np.float32)
-EMB_ROW = {v: i for i, v in enumerate(json.load(open(ROOT / "embedding_ids.json", encoding="utf-8")))}
-SIM_FLOOR = float(np.square(EMB.mean(0)).sum()) + 0.09  # mean similarity over all pairs, plus a margin
-SIM_SPAN = 0.2
-
-MENTIONS = defaultdict(list)
-for _line in open(ROOT / "mentions.jsonl", encoding="utf-8"):
-    _m = json.loads(_line)
-    MENTIONS[_m["vid"]].append(_m)
-LAST_REC = {}   # vid -> "YYYY-MM" of the latest recommending comment (among the mentions kept)
-for _vid, _ms in MENTIONS.items():
-    _months = [_m["month"] for _m in _ms if _m["stance"] in ("rec", "strong_rec")]
-    if _months:
-        LAST_REC[_vid] = max(_months)
-
-META = {}       # vid -> {"dur", "cid", "pub", "views"} or {"gone": True}
-CHAN_ID = {}    # channel name -> YouTube channel id
-_meta_mtime = 0.0
-_meta_lock = threading.Lock()
 
 
 def to_float(x, default=None):
@@ -188,56 +135,37 @@ def parse_dur(iso):
     return d * 86400 + h * 3600 + mi * 60 + s
 
 
-def load_meta():
-    """(Re)load youtube_meta.jsonl when it changes, so a fetch shows up without a restart."""
-    global _meta_mtime
-    if not META_FILE.exists():
-        return
-    mt = META_FILE.stat().st_mtime
-    if mt == _meta_mtime:
-        return
-    with _meta_lock:
-        for line in open(META_FILE, encoding="utf-8"):
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue  # half-written line while a fetch is running
-            it = r.get("item")
-            if it is None or it.get("status", {}).get("privacyStatus") == "private":
-                META[r["vid"]] = {"gone": True}
-                continue
-            sn = it.get("snippet", {})
-            META[r["vid"]] = {"dur": parse_dur(it.get("contentDetails", {}).get("duration")),
-                              "cid": sn.get("channelId"), "pub": (sn.get("publishedAt") or "")[:10],
-                              "views": to_int(it.get("statistics", {}).get("viewCount"))}
-            if r["vid"] in V and sn.get("channelId"):
-                CHAN_ID.setdefault(V[r["vid"]]["channel"], sn["channelId"])
-        _meta_mtime = mt
-
-
-load_meta()
-
 # ---------------------------------------------------------------- state (SQLite)
 
+# `videos` holds every video the app knows: uploads of followed channels (their feeds and back catalogs), the
+# latest uploads of suggested channels, playlist entries, YouTube search results, and what Takeout brought in.
+# `upload` is 1 for a video found in a channel's own list of uploads, 0 for one met anywhere else. `lang` is the
+# language YouTube says it is spoken in (two letters), when YouTube says and the video was described with the key.
 SCHEMA = """
-create table if not exists watched(vid text primary key, ts real);
+create table if not exists watched(vid text primary key, ts real, src text);
 create table if not exists hidden(vid text primary key, ts real);
-create table if not exists follows(channel text primary key, channel_id text, ts real, checked_ts real);
-create table if not exists extra(vid text primary key, title text, channel text, channel_id text,
-                                 dur integer, published text, upload integer default 0);
-create table if not exists playlists(id integer primary key, name text, yt_id text, ts real);
+create table if not exists follows(channel text primary key, channel_id text, ts real, checked_ts real,
+                                   quiet integer default 0, catalog_ts real);
+create table if not exists videos(vid text primary key, title text, channel text, channel_id text,
+                                  dur integer, published text, upload integer default 0, views integer, lang text);
+create table if not exists playlists(id integer primary key, name text, yt_id text, ts real, yt_seen text,
+                                     quiet integer default 0, pin integer default 0);
 create table if not exists items(playlist_id integer, vid text, pos integer, primary key(playlist_id, vid));
 create table if not exists kv(k text primary key, v text);
-create table if not exists ratings(vid text primary key, rating integer, ts real);
+create table if not exists ratings(vid text primary key, rating integer, ts real, src text);
 create table if not exists dearrow(vid text primary key, title text, time real, original integer, ts real);
 create table if not exists ytsearch(q text primary key, vids text, ts real);
 create table if not exists progress(vid text primary key, pos real, dur real, ts real);
 create table if not exists watchlog(day text, vid text, secs real, primary key(day, vid));
 create table if not exists intents(ts real, intent text);
-create table if not exists topics(id text primary key, w integer);
 create table if not exists descs(vid text primary key, text text, ts real);
 create table if not exists sponsor(vid text primary key, segs text, ts real);
+create table if not exists featured(cid text primary key, ids text, ts real);
+create table if not exists suggest(cid text primary key, name text, ts real, dismissed integer default 0, lang text);
 """
+# featured: the channel ids a followed channel features on its own channel page (JSON list), and when that was read.
+# suggest: suggested channels, by id: their name, when their latest uploads were fetched (a row with that time and no
+# name: the channel could not be read), the language most of them are in, and whether the user said "not interested".
 
 
 def report_time(payload):
@@ -262,36 +190,6 @@ def db():
         c.close()
 
 
-DATA.mkdir(parents=True, exist_ok=True)
-with db() as _c:
-    _c.executescript(SCHEMA)
-    if "views" not in {r[1] for r in _c.execute("pragma table_info(extra)")}:
-        _c.execute("alter table extra add column views integer")
-    if "yt_seen" not in {r[1] for r in _c.execute("pragma table_info(playlists)")}:
-        # JSON list of the video ids the YouTube playlist held when it was last imported or synced
-        _c.execute("alter table playlists add column yt_seen text")
-    if "quiet" not in {r[1] for r in _c.execute("pragma table_info(follows)")}:
-        _c.execute("alter table follows add column quiet integer default 0")  # 1: followed, but kept off the home page
-    if "quiet" not in {r[1] for r in _c.execute("pragma table_info(playlists)")}:
-        _c.execute("alter table playlists add column quiet integer default 0")  # 1: its next video stays off the home page
-    if "pin" not in {r[1] for r in _c.execute("pragma table_info(playlists)")}:
-        _c.execute("alter table playlists add column pin integer default 0")  # 1: its next video is on the home page every day
-    for _t in ("watched", "ratings"):  # src='takeout' marks rows that came from a Takeout import, so it can be undone
-        if "src" not in {r[1] for r in _c.execute(f"pragma table_info({_t})")}:
-            _c.execute(f"alter table {_t} add column src text")
-    # Until December 2026 each device kept its own state.db and sync.py carried changes between them through
-    # Syncthing. There is one state.db now, on the server; drop what sync.py left in it.
-    for (_name,) in _c.execute("select name from sqlite_master where type='trigger' and name like 'sync\\_%' escape '\\'").fetchall():
-        _c.execute(f"drop trigger {_name}")
-    for _t in ("sync_ctl", "sync_out", "sync_seen", "sync_in"):
-        _c.execute(f"drop table if exists {_t}")
-
-
-def new_pid():
-    """A random playlist id (from when two devices handed out ids independently; kept so old ids stay valid)."""
-    return secrets.randbelow(2 ** 40) + 2 ** 20
-
-
 def kv_get(c, k, default=None):
     r = c.execute("select v from kv where k=?", (k,)).fetchone()
     return r[0] if r else default
@@ -299,6 +197,84 @@ def kv_get(c, k, default=None):
 
 def kv_set(c, k, v):
     c.execute("insert into kv(k, v) values(?, ?) on conflict(k) do update set v=excluded.v", (k, str(v)))
+
+
+def columns(c, table):
+    return {r[1] for r in c.execute(f"pragma table_info({table})")}
+
+
+def migrate_library(c):
+    """Until December 2026 the app was built around a fixed library of videos recommended on Hacker News, shipped
+    beside the code, and the user's own videos were "extras" next to it. The library is gone and every video is a
+    row of `videos`. Library videos that the user had saved, watched, rated, hidden or started get their row here,
+    once, from the metadata cache the library left in the data folder (youtube_meta.jsonl: raw videos.list items).
+    Under a followed channel's id they take the name it is followed by, so they count as its videos."""
+    if kv_get(c, "library_gone"):
+        return
+    if OLD_META.exists():
+        need = set()
+        for t in ("items", "watched", "ratings", "hidden", "progress"):
+            need |= {r[0] for r in c.execute(f"select vid from {t}")}
+        need -= {r[0] for r in c.execute("select vid from videos")}
+        by_cid = {r[1]: r[0] for r in c.execute("select channel, channel_id from follows where channel_id is not null")}
+        for line in open(OLD_META, encoding="utf-8"):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            it = r.get("item")
+            if r.get("vid") not in need or not it or it.get("status", {}).get("privacyStatus") == "private":
+                continue
+            sn = it.get("snippet", {})
+            c.execute("insert or ignore into videos(vid, title, channel, channel_id, dur, published, upload, views) "
+                      "values(?,?,?,?,?,?,0,?)",
+                      (r["vid"], sn.get("title") or r["vid"], by_cid.get(sn.get("channelId")) or sn.get("channelTitle") or "",
+                       sn.get("channelId"), parse_dur(it.get("contentDetails", {}).get("duration")),
+                       (sn.get("publishedAt") or "")[:10], to_int(it.get("statistics", {}).get("viewCount"))))
+            if sn.get("description"):
+                c.execute("insert or ignore into descs(vid, text, ts) values(?,?,?)", (r["vid"], sn["description"], time.time()))
+    for t in ("topics",):  # "more / less of this topic", which only the library's topics had
+        c.execute(f"drop table if exists {t}")
+    kv_set(c, "library_gone", 1)
+
+
+DATA.mkdir(parents=True, exist_ok=True)
+with db() as _c:
+    _tables = {r[0] for r in _c.execute("select name from sqlite_master where type='table'")}
+    if "extra" in _tables and "videos" not in _tables:  # the user's own videos, from when there was a library too
+        _c.execute("alter table extra rename to videos")
+    _c.executescript(SCHEMA)
+    for _col in ("views integer", "lang text"):
+        if _col.split()[0] not in columns(_c, "videos"):
+            _c.execute(f"alter table videos add column {_col}")
+    if "lang" not in columns(_c, "suggest"):
+        _c.execute("alter table suggest add column lang text")
+    if "yt_seen" not in columns(_c, "playlists"):
+        # JSON list of the video ids the YouTube playlist held when it was last imported or synced
+        _c.execute("alter table playlists add column yt_seen text")
+    if "quiet" not in columns(_c, "follows"):
+        _c.execute("alter table follows add column quiet integer default 0")  # 1: followed, but kept off the home page
+    if "catalog_ts" not in columns(_c, "follows"):
+        _c.execute("alter table follows add column catalog_ts real")  # when its back catalog was last listed
+    if "quiet" not in columns(_c, "playlists"):
+        _c.execute("alter table playlists add column quiet integer default 0")  # 1: its next video stays off the home page
+    if "pin" not in columns(_c, "playlists"):
+        _c.execute("alter table playlists add column pin integer default 0")  # 1: its next video is on the home page every day
+    for _t in ("watched", "ratings"):  # src='takeout' marks rows that came from a Takeout import, so it can be undone
+        if "src" not in columns(_c, _t):
+            _c.execute(f"alter table {_t} add column src text")
+    # Until December 2026 each device kept its own state.db and sync.py carried changes between them through
+    # Syncthing. There is one state.db now, on the server; drop what sync.py left in it.
+    for (_name,) in _c.execute("select name from sqlite_master where type='trigger' and name like 'sync\\_%' escape '\\'").fetchall():
+        _c.execute(f"drop trigger {_name}")
+    for _t in ("sync_ctl", "sync_out", "sync_seen", "sync_in"):
+        _c.execute(f"drop table if exists {_t}")
+    migrate_library(_c)
+
+
+def new_pid():
+    """A random playlist id (from when two devices handed out ids independently; kept so old ids stay valid)."""
+    return secrets.randbelow(2 ** 40) + 2 ** 20
 
 
 def later_id(c, create=False):
@@ -321,7 +297,7 @@ class State:
         self.watched = {r[0]: r[1] for r in c.execute("select vid, ts from watched")}
         self.hidden = {r[0] for r in c.execute("select vid from hidden")}
         self.follows = {r[0]: r[1] for r in c.execute("select channel, channel_id from follows")}
-        self.extra = {r["vid"]: dict(r) for r in c.execute("select * from extra")}
+        self.videos = {r["vid"]: dict(r) for r in c.execute("select * from videos")}
         self.ratings = {r[0]: r[1] for r in c.execute("select vid, rating from ratings")}  # 1 liked, -1 disliked
         self.settings = {k: kv_get(c, k, "1" if on else "0") == "1" for k, on in SETTINGS.items()}
         self.progress = {r["vid"]: dict(r) for r in c.execute("select * from progress")}  # started, not finished
@@ -331,7 +307,6 @@ class State:
         self.speed = to_float(kv_get(c, "speed"), 1)
         self.dl_quality = to_int(kv_get(c, "dl_quality")) or 720
         self.sb = {k: kv_get(c, "sb:" + k, d[1]) for k, d in SB_CATS.items()}  # category -> skip / ask / off
-        self.topics = {r[0]: r[1] for r in c.execute("select id, w from topics")}  # area or category id -> 1 more, -1 less
         self.in_pl = {}  # vid -> (id, name) of the oldest playlist that holds it
         for r in c.execute("select i.vid, p.id, p.name from items i join playlists p on p.id=i.playlist_id "
                            "order by p.ts desc"):
@@ -339,24 +314,31 @@ class State:
         self.later_id = later_id(c)
         self.later = ({r[0] for r in c.execute("select vid from items where playlist_id=?", (self.later_id,))}
                       if self.later_id else set())
+        self.featured = {r[0]: json.loads(r[1]) for r in c.execute("select cid, ids from featured")}
+        self.suggest = {r["cid"]: dict(r) for r in c.execute("select * from suggest")}
         self.da = {}  # vid -> DeArrow title/frame, only what is cached and fresh; the frontend asks for the rest
         if self.settings["dearrow"]:
             self.da = {r["vid"]: {"title": r["title"], "time": r["time"], "original": bool(r["original"])}
                        for r in c.execute("select * from dearrow where ts > ?", (time.time() - DEARROW_TTL,))}
 
     def available(self, vid):
-        return (vid in V and not META.get(vid, {}).get("gone")) or vid in self.extra
+        return vid in self.videos
 
     def dur(self, vid):
-        if vid in V:
-            return META.get(vid, {}).get("dur")
-        return (self.extra.get(vid) or {}).get("dur")
+        return (self.videos.get(vid) or {}).get("dur")
 
     def is_new(self, vid):
-        e = self.extra.get(vid)
+        e = self.videos.get(vid)
         if not e or not e["upload"] or e["channel"] not in self.follows or vid in self.watched:
             return False
         return (e["published"] or "") >= (date.today() - timedelta(days=NEW_DAYS)).isoformat()
+
+    def own(self, vid):
+        """Is this one of the user's own videos: an upload of a followed channel, in a playlist, watched, rated or
+        started? (The rest are suggestions and leftovers of YouTube searches.)"""
+        e = self.videos.get(vid)
+        return bool(e and ((e["upload"] and e["channel"] in self.follows) or vid in self.in_pl or vid in self.watched
+                           or vid in self.ratings or vid in self.progress))
 
 
 _snap = (None, 0.0, None)  # (state.db's data_version, when, the State read then)
@@ -382,16 +364,9 @@ def snapshot(c):
 
 
 def card(vid, st):
-    if vid in V:
-        v = V[vid]
-        d = {"vid": vid, "title": v["title"], "channel": v["channel"], "why": v["why_hn"],
-             "type": v["content_type"], "hn": True,
-             "pub": META.get(vid, {}).get("pub"), "views": META.get(vid, {}).get("views")}
-    else:
-        e = st.extra[vid]
-        d = {"vid": vid, "title": e["title"], "channel": e["channel"], "pub": e["published"], "views": e["views"],
-             "hn": False, "upload": bool(e["upload"]), "new": st.is_new(vid)}
-    d["dur"] = st.dur(vid)
+    e = st.videos[vid]
+    d = {"vid": vid, "title": e["title"], "channel": e["channel"], "pub": e["published"], "views": e["views"],
+         "upload": bool(e["upload"]), "new": st.is_new(vid), "dur": e["dur"]}
     d["watched"] = vid in st.watched
     d["followed"] = d["channel"] in st.follows
     d["rating"] = st.ratings.get(vid, 0)
@@ -405,22 +380,13 @@ def card(vid, st):
     return d
 
 
-def passes(vid, st, area="", cat="", length="", types=None):
+def passes(vid, st, length=""):
     if length:
         d = st.dur(vid)
         lo, hi = LEN_BUCKETS.get(length, (0, 10 ** 9))
         if d is None or not lo <= d < hi:
             return False
-    if vid in V:
-        v = V[vid]
-        if types and v["content_type"] not in types:
-            return False
-        if cat and not any(c["id"] == cat for c in v["categories"]):
-            return False
-        if area and not any(c["area"] == area for c in v["categories"]):
-            return False
-        return True
-    return not (area or cat)  # videos from outside the HN data have no topic
+    return True
 
 
 # ---------------------------------------------------------------- YouTube API
@@ -444,6 +410,10 @@ def yt(path, **params):
         raise HTTPException(502, "Could not reach the YouTube API (network problem?).")
 
 
+def has_key():
+    return bool(os.environ.get("YOUTUBE_API_KEY"))
+
+
 def fetch_video_info(vids):
     out = {}
     for i in range(0, len(vids), 50):
@@ -455,28 +425,36 @@ def fetch_video_info(vids):
                              "pub": sn["publishedAt"][:10],
                              "views": to_int(it.get("statistics", {}).get("viewCount")),
                              "live": sn.get("liveBroadcastContent", "none") != "none",
+                             "lang": (sn.get("defaultAudioLanguage") or sn.get("defaultLanguage") or "")[:2].lower() or None,
                              "desc": sn.get("description") or ""}
     return out
 
 
-def add_extra(c, vid, info, upload=0, channel=None):
-    c.execute("insert into extra(vid, title, channel, channel_id, dur, published, upload, views) values(?,?,?,?,?,?,?,?) "
-              "on conflict(vid) do update set upload=max(upload, excluded.upload), "
-              "views=coalesce(excluded.views, views)",
+def playable(info):
+    """Not a Short or a clip, and not a live stream (or one still to come)."""
+    return info["dur"] >= MIN_UPLOAD_SECONDS and not info["live"]
+
+
+def add_video(c, vid, info, upload=0, channel=None, desc=False):
+    """Store a video (or, if known, mark it an upload and refresh its view count). Its description is kept only
+    when asked: most videos are never opened, and an opened one fetches its own."""
+    c.execute("insert into videos(vid, title, channel, channel_id, dur, published, upload, views, lang) "
+              "values(?,?,?,?,?,?,?,?,?) on conflict(vid) do update set upload=max(upload, excluded.upload), "
+              "views=coalesce(excluded.views, views), dur=coalesce(dur, excluded.dur), lang=coalesce(lang, excluded.lang)",
               (vid, info["title"], channel or info["channel"], info["cid"], info["dur"], info["pub"], upload,
-               info.get("views")))
-    if info.get("desc") is not None:
+               info.get("views"), info.get("lang")))
+    if desc and info.get("desc") is not None:
         c.execute("insert or replace into descs(vid, text, ts) values(?,?,?)", (vid, info["desc"], time.time()))
 
 
 def learn_videos(c, vids):
-    """Fetch and store YouTube's details for the videos that are neither HN videos nor extras yet.
-    Returns the ids YouTube would not describe (deleted or private)."""
-    known = {r[0] for r in c.execute("select vid from extra")}
-    need = list(dict.fromkeys(v for v in vids if v not in V and v not in known))
+    """Fetch and store YouTube's details for the videos not known yet. Returns the ids YouTube would not
+    describe (deleted or private)."""
+    known = {r[0] for r in c.execute("select vid from videos")}
+    need = list(dict.fromkeys(v for v in vids if v not in known))
     fresh = fetch_video_info(need) if need else {}
     for vid, i in fresh.items():
-        add_extra(c, vid, i)
+        add_video(c, vid, i, desc=True)
     return {v for v in need if v not in fresh}
 
 
@@ -489,19 +467,18 @@ def yt_playlist_vids(yt_id, cap=500):
         token = r.get("nextPageToken")
         if not token:
             break
-    return list(dict.fromkeys(vids))
+    return list(dict.fromkeys(vids))[:cap]
 
 
-_refresh_lock = threading.Lock()
 FEED_NS = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015",
            "m": "http://search.yahoo.com/mrss/"}
 
 
 def feed_uploads(cid):
     """A channel's latest uploads from YouTube's public feed, which needs no API key (so uploads refresh without
-    one): [{vid, title, pub, views}], newest first, at most 15. The feed of the channel's "videos" playlist
-    (UULF) leaves out Shorts and live streams; when YouTube does not serve it, the channel's whole feed is read
-    and the entries that link to /shorts/ are dropped. The feed has no durations."""
+    one): {name, items: [{vid, title, pub, views}]}, newest first, at most 15. The feed of the channel's "videos"
+    playlist (UULF) leaves out Shorts and live streams; when YouTube does not serve it, the channel's whole feed is
+    read and the entries that link to /shorts/ are dropped. The feed has no durations."""
     import xml.etree.ElementTree as ET
     last = None
     for q in (f"playlist_id=UULF{cid[2:]}", f"channel_id={cid}"):
@@ -526,39 +503,40 @@ def feed_uploads(cid):
             out.append({"vid": vid, "title": en.findtext("a:title", "", FEED_NS),
                         "pub": en.findtext("a:published", "", FEED_NS)[:10],
                         "views": to_int(stats.get("views")) if stats is not None else None})
-        return out
+        name = root.findtext("a:author/a:name", "", FEED_NS) or root.findtext("a:entry/a:author/a:name", "", FEED_NS)
+        return {"name": name.strip(), "items": out}
     raise HTTPException(502, last)
 
 
-def channel_id_for(name, cid):
-    """The YouTube channel id of a followed channel: stored, from the library's metadata, or (with the API key)
-    from the details of one of its videos."""
-    cid = cid or CHAN_ID.get(name)
-    if not cid and BY_CHANNEL.get(name) and os.environ.get("YOUTUBE_API_KEY"):
-        info = fetch_video_info(BY_CHANNEL[name][:5])
-        cid = next((i["cid"] for i in info.values()), None)
-    return cid
+def channel_id_for(c, name, cid):
+    """The YouTube channel id of a followed channel: stored, else that of a known video of a channel by that name."""
+    if cid:
+        return cid
+    r = c.execute("select channel_id from videos where channel=? and channel_id is not null limit 1", (name,)).fetchone()
+    return r[0] if r else None
+
+
+_refresh_lock = threading.Lock()
 
 
 def refresh_uploads():
     """Pull recent uploads for every followed channel. The list of uploads comes from YouTube's public feeds, which
     need no key; with the API key, new videos are then described by videos.list (1 quota unit per 50 videos), which
-    gives their length, and uploads another device found without a key get theirs filled in. Without the key an
-    upload has no length until it is played or a device with the key sees it."""
+    gives their length and drops Shorts and live streams, and uploads found without a key get their length filled
+    in. Without the key an upload has no length until it is played."""
     added, errors = 0, []
-    key = bool(os.environ.get("YOUTUBE_API_KEY"))
+    key = has_key()
     with _refresh_lock:
         with db() as c:
-            follows = [tuple(r) for r in c.execute("select channel, channel_id from follows")]
-            known = {r[0] for r in c.execute("select vid from extra where upload=1")}
+            follows = [(r[0], channel_id_for(c, r[0], r[1])) for r in c.execute("select channel, channel_id from follows").fetchall()]
+            known = {r[0] for r in c.execute("select vid from videos where upload=1")}
 
         def one(f):
             name, cid = f
+            if not cid:
+                return name, None, None, "could not find its YouTube channel id"
             try:
-                cid = channel_id_for(name, cid)
-                if not cid:
-                    return name, None, None, "could not find its YouTube channel id"
-                return name, cid, feed_uploads(cid), None
+                return name, cid, feed_uploads(cid)["items"], None
             except HTTPException as e:
                 return name, cid, None, e.detail
         with ThreadPoolExecutor(8) as ex:
@@ -571,20 +549,20 @@ def refresh_uploads():
             with db() as c:
                 c.execute("update follows set channel_id=?, checked_ts=? where channel=?", (cid, time.time(), name))
             for e in entries:
-                if e["vid"] not in V and e["vid"] not in known:
+                if e["vid"] not in known:
                     fresh.setdefault(e["vid"], (name, dict(e, cid=cid)))
         info, short, described = {}, set(), False
         if key:
             try:
-                with db() as c:  # uploads stored without a length, by this device or another one without the key
-                    nodur = [r[0] for r in c.execute("select vid from extra where upload=1 and dur is null")]
+                with db() as c:  # uploads stored without a length, found while there was no key
+                    nodur = [r[0] for r in c.execute("select vid from videos where upload=1 and dur is null")]
                 info = fetch_video_info(list(fresh) + nodur)
                 described = True
-                short = {v for v, i in info.items() if i["dur"] < MIN_UPLOAD_SECONDS or i["live"]}
+                short = {v for v, i in info.items() if not playable(i)}
                 with db() as c:
                     for v in nodur:
                         if v in info:
-                            c.execute("update extra set dur=?, upload=? where vid=?",
+                            c.execute("update videos set dur=?, upload=? where vid=?",
                                       (info[v]["dur"], 0 if v in short else 1, v))
             except HTTPException as e:
                 errors.append(f"video details: {e.detail}")
@@ -594,25 +572,268 @@ def refresh_uploads():
                     continue
                 i = info.get(vid) or {"title": e["title"], "channel": name, "cid": e["cid"], "dur": None,
                                       "pub": e["pub"], "views": e["views"]}
-                add_extra(c, vid, i, upload=1, channel=name)
+                add_video(c, vid, i, upload=1, channel=name)
                 added += 1
             kv_set(c, "last_refresh", time.time())
     return {"added": added, "errors": errors}
 
 
+_catalog_lock = threading.Lock()
+
+
+def refresh_catalog():
+    """List the older uploads of followed channels (needs the key): up to CATALOG_MAX of each channel's videos,
+    newest first, from its "videos" playlist (UULF: no Shorts or live streams; the whole uploads playlist, UU, when
+    there is no such playlist), described by videos.list. Done when a channel is followed and then every
+    CATALOG_EVERY; new uploads come in through the feeds meanwhile. About 2 quota units per 50 videos."""
+    if not has_key():
+        return {"channels": 0, "added": 0, "errors": []}
+    added, done, errors = 0, 0, []
+    with _catalog_lock:
+        with db() as c:
+            due = [(r[0], channel_id_for(c, r[0], r[1])) for r in c.execute(
+                "select channel, channel_id from follows where catalog_ts is null or catalog_ts < ?",
+                (time.time() - CATALOG_EVERY,)).fetchall()]
+            known = {r[0] for r in c.execute("select vid from videos where upload=1")}
+
+        def one(f):
+            name, cid = f
+            if not cid:
+                return name, None, "could not find its YouTube channel id"
+            try:
+                try:
+                    vids = yt_playlist_vids("UULF" + cid[2:], CATALOG_MAX)
+                except HTTPException:
+                    vids = yt_playlist_vids("UU" + cid[2:], CATALOG_MAX)
+                new = [v for v in vids if v not in known]
+                return name, (fetch_video_info(new) if new else {}), None
+            except HTTPException as e:
+                return name, None, e.detail
+        with ThreadPoolExecutor(4) as ex:
+            for name, info, err in ex.map(one, due):
+                if err:
+                    errors.append(f"{name}: {err}")
+                    continue
+                with db() as c:
+                    for vid, i in info.items():
+                        if playable(i):
+                            add_video(c, vid, i, upload=1, channel=name)
+                            added += 1
+                    c.execute("update follows set catalog_ts=? where channel=?", (time.time(), name))
+                done += 1
+    return {"channels": done, "added": added, "errors": errors}
+
+
+# ---------------------------------------------------------------- suggested channels
+#
+# Channels the user does not follow but might like, from two places: the channels that followed channels feature
+# on their own channel pages (channelSections, with the key), and channels the user keeps saving, liking or
+# watching videos of. Each suggested channel's latest uploads are kept, so Discover can show them and Home can
+# offer one or two.
+
+def suggestions(st):
+    """[{cid, name, score, by, saved, watched, ts}], best first. A followed channel featuring it counts 2 (`by`
+    lists their names); each of its videos in a playlist or liked counts 1 and each one watched 0.5, SAVED_MAX at
+    most together; each one disliked counts -1. Channels the user said "not interested" to are left out, and so are
+    channels speaking a language the user does not watch in, as far as YouTube says (many a channel features its
+    own versions in other languages)."""
+    followed = {cid for cid in st.follows.values() if cid}
+    names = {cid: n for n, cid in st.follows.items() if cid}
+    score, by, saved, watched, name = Counter(), defaultdict(list), Counter(), Counter(), {}
+    mine, theirs = Counter(), defaultdict(Counter)  # languages of the user's own videos, and of each other channel's
+    for cid, ids in st.featured.items():
+        if cid in names:  # (not of a channel unfollowed since)
+            for x in dict.fromkeys(ids):
+                if x not in followed:
+                    score[x] += 2
+                    by[x].append(names[cid])
+    for e in st.videos.values():
+        x = e["channel_id"]
+        if e["lang"] and st.own(e["vid"]):
+            mine[e["lang"]] += 1
+        if not x or x in followed or e["channel"] in st.follows:
+            continue
+        if e["lang"]:
+            theirs[x][e["lang"]] += 1
+        name.setdefault(x, e["channel"])
+        v, r = e["vid"], st.ratings.get(e["vid"], 0)
+        if v in st.in_pl or r > 0:
+            saved[x] += 1
+        elif v in st.watched:
+            watched[x] += 1
+        if r < 0:
+            score[x] -= 1
+    for x in set(saved) | set(watched):  # (a whole channel's worth saved in one playlist is not 400 reasons)
+        score[x] += min(SAVED_MAX, saved[x] + 0.5 * watched[x])
+    total = sum(mine.values())
+    langs = {k for k, n in mine.items() if n >= 0.05 * total} if total >= 20 else None
+    out = []
+    for x, s in score.items():
+        row = st.suggest.get(x) or {}
+        if s < SUGGEST_MIN or row.get("dismissed"):
+            continue
+        if row.get("ts") and not row.get("name"):
+            continue
+        lang = theirs[x].most_common(1)[0][0] if theirs[x] else row.get("lang")
+        if langs and lang and lang not in langs:
+            continue
+        out.append({"cid": x, "name": row.get("name") or name.get(x), "score": s, "by": sorted(by[x], key=str.lower),
+                    "saved": saved[x], "watched": watched[x], "ts": row.get("ts")})
+    out.sort(key=lambda s: (-s["score"], -s["saved"] - s["watched"], s["cid"]))  # (stable as names become known)
+    return out
+
+
+def names_list(ns):
+    return ns[0] if len(ns) == 1 else f"{ns[0]} and {ns[1]}" if len(ns) == 2 else f"{ns[0]}, {ns[1]} and {len(ns) - 2} more"
+
+
+def suggest_why(s, short=False):
+    """Why a channel is suggested, in personal terms: "Featured by Veritasium and Numberphile; 3 of its videos are
+    in your playlists or likes". Short: the first reason only."""
+    bits = []
+    if s["by"]:
+        bits.append("Featured by " + names_list(s["by"]))
+    if s["saved"]:
+        n = s["saved"]
+        bits.append(f"{n} of its videos {'is' if n == 1 else 'are'} in your playlists or likes"
+                    if bits or not short else f"You saved {n} of its videos")
+    elif s["watched"]:
+        bits.append(f"you watched {s['watched']} of its videos" if bits else f"You watched {s['watched']} of its videos")
+    return bits[0] if short else "; ".join(bits)
+
+
+_suggest_lock = threading.Lock()
+
+
+def refresh_suggest(force=False):
+    """Look again at whom to suggest: what each followed channel features (1 quota unit each, with the key; not
+    again within SUGGEST_EVERY unless forced), then the latest uploads of the best SUGGEST_CHANNELS candidates from
+    their feeds (no key needed; with it, their lengths too, and Shorts and live streams left out)."""
+    errors, now = [], time.time()
+    key = has_key()
+    with _suggest_lock:
+        with db() as c:
+            st = State(c)
+        if key:
+            with db() as c:
+                fresh = {r[0] for r in c.execute("select cid from featured where ts > ?", (now - SUGGEST_EVERY,))}
+            todo = [cid for cid in dict.fromkeys(st.follows.values()) if cid and (force or cid not in fresh)]
+
+            def feat(cid):
+                try:
+                    r = yt("channelSections", part="contentDetails", channelId=cid)
+                except HTTPException as e:
+                    return cid, None, e.detail
+                return cid, [x for s in r.get("items", []) for x in (s.get("contentDetails") or {}).get("channels") or []], None
+            with ThreadPoolExecutor(8) as ex:
+                got = list(ex.map(feat, todo))
+            with db() as c:
+                for cid, ids, err in got:
+                    if err:
+                        errors.append(err)
+                    else:
+                        c.execute("insert or replace into featured(cid, ids, ts) values(?,?,?)", (cid, json.dumps(ids), now))
+                st = State(c)
+        # Twice as many candidates as are kept are looked at: some turn out to speak another language
+        pool = suggestions(st)[:2 * SUGGEST_CHANNELS]
+        stale = [s for s in pool if force or not s["ts"] or s["ts"] < now - SUGGEST_EVERY]
+
+        def feed(s):
+            try:
+                return s, feed_uploads(s["cid"]), None
+            except HTTPException as e:
+                return s, None, e.detail
+        with ThreadPoolExecutor(8) as ex:
+            got = list(ex.map(feed, stale))
+        info = {}
+        if key:
+            want = [e["vid"] for _, f, _ in got if f for e in f["items"] if e["vid"] not in st.videos]
+            try:
+                info = fetch_video_info(want) if want else {}
+            except HTTPException as e:
+                errors.append(e.detail)
+                key = False  # store what the feeds say, lengths unknown
+        with db() as c:
+            for s, f, err in got:
+                if err:
+                    errors.append(f"{s['name'] or s['cid']}: {err}")
+                    if "404" in err:  # no such channel (any more): not to be tried again for a while
+                        c.execute("insert into suggest(cid, ts) values(?,?) on conflict(cid) do update set ts=excluded.ts",
+                                  (s["cid"], now))
+                    continue
+                name = f["name"] or s["name"] or s["cid"]
+                n = 0
+                for e in f["items"]:
+                    if n >= SUGGEST_VIDEOS:
+                        break
+                    if e["vid"] in st.videos:
+                        c.execute("update videos set upload=1 where vid=?", (e["vid"],))
+                        n += 1
+                        continue
+                    i = info.get(e["vid"])
+                    if key and not (i and playable(i)):
+                        continue
+                    add_video(c, e["vid"], i or {"title": e["title"], "channel": name, "cid": s["cid"], "dur": None,
+                                                 "pub": e["pub"], "views": e["views"]}, upload=1, channel=name)
+                    n += 1
+                lang = Counter(info[e["vid"]]["lang"] for e in f["items"] if info.get(e["vid"], {}).get("lang")).most_common(1)
+                c.execute("insert into suggest(cid, name, ts, lang) values(?,?,?,?) on conflict(cid) do update set "
+                          "name=excluded.name, ts=excluded.ts, lang=coalesce(excluded.lang, lang)",
+                          (s["cid"], name, now, lang[0][0] if lang else None))
+            top = suggestions(State(c))[:SUGGEST_CHANNELS]
+            prune_channels(c, {s["cid"] for s in top})
+            kv_set(c, "last_suggest", now)
+    return {"channels": len(top), "errors": errors}
+
+
+def prune_channels(c, keep):
+    """Forget the uploads kept of channels that are neither followed nor among the suggested ones (channel ids in
+    `keep`), except videos the user did something with: in a playlist, watched, rated, hidden or started."""
+    keep = set(keep) | {r[0] for r in c.execute("select channel_id from follows where channel_id is not null")}
+    names = {r[0] for r in c.execute("select channel from follows")}
+    used = set()
+    for t in ("items", "watched", "ratings", "hidden", "progress"):
+        used |= {r[0] for r in c.execute(f"select vid from {t}")}
+    gone = [(r[0],) for r in c.execute("select vid, channel, channel_id from videos where upload=1")
+            if r[2] not in keep and r[1] not in names and r[0] not in used]
+    c.executemany("delete from videos where vid=?", gone)
+    if gone:
+        c.execute("delete from descs where vid not in (select vid from videos)")
+
+
+# The background job, started from /api/mix: uploads every 12 hours, back catalogs of channels that need one (at
+# most hourly, so a run out of quota is not retried on every page), suggestions weekly.
+_bg_lock = threading.Lock()
+
+
 def maybe_refresh_in_background():
+    now = time.time()
     with db() as c:
         if not c.execute("select 1 from follows limit 1").fetchone():
             return
-        if time.time() - float(kv_get(c, "last_refresh", 0)) < 12 * 3600:
+        due_up = now - float(kv_get(c, "last_refresh", 0)) >= 12 * 3600
+        due_cat = (has_key() and now - float(kv_get(c, "last_catalog", 0)) >= 3600
+                   and c.execute("select 1 from follows where catalog_ts is null or catalog_ts < ? limit 1",
+                                 (now - CATALOG_EVERY,)).fetchone() is not None)
+        due_sug = now - float(kv_get(c, "last_suggest_try", 0)) >= SUGGEST_EVERY
+        if not (due_up or due_cat or due_sug) or not _bg_lock.acquire(blocking=False):
             return
-        kv_set(c, "last_refresh", time.time())
+        for k, due in (("last_refresh", due_up), ("last_catalog", due_cat), ("last_suggest_try", due_sug)):
+            if due:
+                kv_set(c, k, now)
 
     def run():
         try:
-            refresh_uploads()
-        except Exception:
-            pass
+            for fn, due in ((refresh_uploads, due_up), (refresh_catalog, due_cat), (refresh_suggest, due_sug)):
+                if due:
+                    try:
+                        r = fn()
+                        if r.get("errors"):
+                            print(f"{fn.__name__}: {len(r['errors'])} problem(s), first: {r['errors'][0]}", flush=True)
+                    except Exception:
+                        traceback.print_exc()
+        finally:
+            _bg_lock.release()
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -630,94 +851,24 @@ def playlist_rows(c):
     return pls
 
 
-_taste_cache = (None, None)
-
-
-def taste(st):
-    """Affinity of every HN video to what the user liked: {"aff": {vid: float}, "why": {vid: (kind, source vid)}}.
-    Affinity is the best rescaled similarity to a liked video (watched ones count WATCH_WEIGHT), plus a bonus
-    for sharing HN recommenders with a like or coming from a liked channel, minus closeness to a dislike."""
-    global _taste_cache
-    sig = (tuple(sorted(st.ratings.items())), tuple(sorted(v for v in st.watched if v in EMB_ROW)))
-    if _taste_cache[0] == sig:
-        return _taste_cache[1]
-    likes = [v for v, r in st.ratings.items() if r > 0]
-    dislikes = [v for v, r in st.ratings.items() if r < 0 and v in EMB_ROW]
-    seen = sorted((v for v in st.watched if v not in st.ratings and v in EMB_ROW), key=st.watched.get, reverse=True)[:150]
-    pos = [(v, 1.0, "liked") for v in likes if v in EMB_ROW] + [(v, WATCH_WEIGHT, "watched") for v in seen]
-
-    def sims(vids):
-        return (EMB @ EMB[[EMB_ROW[v] for v in vids]].T - SIM_FLOOR) / SIM_SPAN
-
-    n = len(EMB)
-    best, src = np.zeros(n, np.float32), np.zeros(n, np.int64)
-    if pos:
-        s = np.clip(sims([p[0] for p in pos]), 0, 1.2) * np.array([p[1] for p in pos], np.float32)
-        best, src = s.max(1), s.argmax(1)
-    aff = best.copy()
-    if dislikes:
-        aff -= 0.8 * np.clip(sims(dislikes), 0, 1.2).max(1)
-    graph = {}  # videos recommended by the same HN people as a like
-    for l in likes:
-        for r in RELATED.get(l, []):
-            if r in EMB_ROW and r not in graph:
-                graph[r] = l
-                aff[EMB_ROW[r]] += 0.2
-    liked_channels = {V[v]["channel"] if v in V else (st.extra.get(v) or {}).get("channel") for v in likes}
-    out, why = {}, {}
-    for v in VIDEOS:
-        vid = v["vid"]
-        i = EMB_ROW.get(vid)
-        if i is None:
-            continue
-        a = float(aff[i]) + (0.1 if v["channel"] in liked_channels else 0)
-        out[vid] = a
-        if a >= 0.15:
-            if pos and (best[i] >= 0.3 or vid not in graph) and best[i] > 0:
-                why[vid] = (pos[src[i]][2], pos[src[i]][0])
-            elif vid in graph:
-                why[vid] = ("graph", graph[vid])
-    res = {"aff": out, "why": why}
-    _taste_cache = (sig, res)
-    return res
-
-
-def taste_reason(t, vid, weak=True):
-    kind, source = t["why"].get(vid, (None, None))
-    if not kind or (kind == "watched" and not weak):
-        return None
-    title = V[source]["title"]
-    title = title if len(title) <= 46 else title[:45].rstrip() + "…"
-    lead = {"liked": "Because you liked", "watched": "Because you watched", "graph": "Often recommended with"}[kind]
-    return {"kind": "taste", "text": f"{lead}: {title}", "vid": source}
-
-
-def topic_weight(vid, st):
-    """-1..1: how much the user asked for more or less of this video's topics on the Explore page. A setting on
-    a category overrides the one on its area; the video's first category counts double."""
-    if not st.topics or vid not in V:
-        return 0.0
-    tot = n = 0
-    for i, c in enumerate(V[vid]["categories"]):
-        w = st.topics.get(c["id"])
-        if w is None:
-            w = st.topics.get(c["area"], 0)
-        k = 1 if i else 2
-        tot, n = tot + k * w, n + k
-    return tot / n if n else 0.0
-
-
-def topic_pull(tw):
-    return TOPIC_MORE ** tw if tw >= 0 else TOPIC_LESS ** -tw
-
-
-def topic_reason(vid, st):
-    for c in V[vid]["categories"]:
-        if st.topics.get(c["id"], 0) > 0:
-            return {"kind": "topic", "text": f"You asked for more: {c['name']}", "cat": c["id"]}
-        if st.topics.get(c["area"], 0) > 0 and st.topics.get(c["id"]) is None:
-            return {"kind": "topic", "text": f"You asked for more: {c['area_name']}", "area": c["area"]}
-    return None
+def channel_pull(st):
+    """How much the user's own marks lean towards each channel, as a multiplier for sampling weights (0.3 to 4):
+    a like counts +1 and a dislike -1, watched videos +0.3 each (1.5 at most), saved ones +0.2 each (1 at most)."""
+    lean, seen, saved = defaultdict(float), Counter(), Counter()
+    for v, r in st.ratings.items():
+        if v in st.videos:
+            lean[st.videos[v]["channel"]] += r
+    for v in st.watched:
+        if v in st.videos:
+            seen[st.videos[v]["channel"]] += 1
+    for v in st.in_pl:
+        if v in st.videos:
+            saved[st.videos[v]["channel"]] += 1
+    for ch, n in seen.items():
+        lean[ch] += min(1.5, 0.3 * n)
+    for ch, n in saved.items():
+        lean[ch] += min(1.0, 0.2 * n)
+    return {ch: min(4.0, max(0.3, math.exp(0.6 * x))) for ch, x in lean.items()}
 
 
 def today_tally(c):
@@ -727,16 +878,11 @@ def today_tally(c):
     return {"secs": int(r[0]), "videos": int(r[1])}
 
 
-def primary_area(vid):
-    cats = V[vid]["categories"] if vid in V else None
-    return (cats[0]["area"], cats[0]["area_name"]) if cats else ("-", "")
-
-
-def build_mix(c, area="", cat="", length="", types=None):
-    """The home page: one large pick and a single grid. The grid starts with what the user already chose (videos
-    they started, the next in their playlists, uploads from followed channels), then a few suggestions near their
-    taste and a few deliberately far from it. It is a fixed, small page, stable for the whole day: each video gets
-    a fixed random draw from (date, reshuffle count), so following a channel or watching something only nudges it
+def build_mix(c, length=""):
+    """The home page: one large pick and a single grid of what the user already chose (videos they started, the
+    next in their playlists, recent uploads from followed channels), older videos from followed channels, and one
+    or two from channels they might like. It is a fixed, small page, stable for the whole day: each video gets a
+    fixed random draw from (date, reshuffle count), so following a channel or watching something only nudges it
     instead of redealing."""
     st = snapshot(c)
     today = date.today()
@@ -746,16 +892,17 @@ def build_mix(c, area="", cat="", length="", types=None):
     if st.hide_watched:
         done |= set(st.watched)
     done |= {v for v, r in st.ratings.items() if r < 0}
-    tst = taste(st)
-    flt = dict(area=area, cat=cat, length=length)
     reasons = {}
+
+    def fits(e):  # an upload that may be on Home: not too long for the setting, and through the filter
+        return not (st.home_max_len and (e["dur"] or 0) > st.home_max_len) and passes(e["vid"], st, length)
 
     # 0. Continue: started and not finished, most recent first. One played in the last day is always offered; an
     #    older one only on some days, ever fewer as it ages, so a video left unfinished on purpose fades from Home
     #    (all of them stay at the top of History).
     now = time.time()
     cont = [v for v, p in sorted(st.progress.items(), key=lambda x: -x[1]["ts"])
-            if v not in st.watched and v not in st.hidden and st.available(v) and passes(v, st, **flt)
+            if v not in st.watched and v not in st.hidden and st.available(v) and passes(v, st, length)
             and rnd(seed + "co", v) < 0.5 ** (max(0.0, (now - p["ts"]) / 86400 - 1) / CONTINUE_HALF_LIFE)]
     cont = cont[:HOME_CONTINUE]
     used = set(cont)
@@ -767,103 +914,79 @@ def build_mix(c, area="", cat="", length="", types=None):
         if p["quiet"]:
             continue
         nxt = next((v for v in p["vids"] if v not in done and st.available(v)), None)
-        if nxt and nxt not in used and nxt not in reasons and passes(nxt, st, **flt):
+        if nxt and nxt not in used and nxt not in reasons and passes(nxt, st, length):
             reasons[nxt] = {"kind": "next", "text": f"Next in: {p['name']}", "playlist": p["id"], "pin": bool(p["pin"])}
             nexts.append(nxt)
     # Pinned playlists are all there, every day; the others fill what is left of the few places. "Watch later"
     # is the queue filled one click at a time, so its next video is always among them
     nexts = sorted(nexts, key=lambda v: (not reasons[v]["pin"], reasons[v]["playlist"] != st.later_id, rnd(seed + "pl", v)))
     nexts = nexts[:max(HOME_PLAYLISTS, sum(reasons[v]["pin"] for v in nexts))]
+    used |= set(nexts)
 
-    # 2. Queue, part two: uploads from followed channels, recent ones first, one per channel.
-    # (not from channels the user keeps off the home page, and not longer than the limit set in Settings)
-    ups = [e for e in st.extra.values() if e["upload"] and e["channel"] in st.follows and e["channel"] not in st.quiet
-           and not (st.home_max_len and (e["dur"] or 0) > st.home_max_len)
-           and e["vid"] not in done and e["vid"] not in used and e["vid"] not in reasons and passes(e["vid"], st, **flt)]
-    ups.sort(key=lambda e: (not st.is_new(e["vid"]), rnd(seed + "up", e["vid"])))
-    uploads, chans = [], set()
+    # 2. Queue, part two: recent uploads from followed channels, new ones first, one per channel
+    # (not from channels the user keeps off the home page, and not longer than the limit set in Settings).
+    recent = (today - timedelta(days=RECENT_DAYS)).isoformat()
+    mine = [e for e in st.videos.values() if e["upload"] and e["channel"] in st.follows and e["channel"] not in st.quiet
+            and e["vid"] not in done and e["vid"] not in used and fits(e)]
+    ups = sorted((e for e in mine if (e["published"] or "") >= recent),
+                 key=lambda e: (not st.is_new(e["vid"]), rnd(seed + "up", e["vid"])))
+    uploads, per_channel = [], Counter()
     for e in ups:
         if len(uploads) >= HOME_UPLOADS:
             break
-        if e["channel"] in chans:
+        if per_channel[e["channel"]]:
             continue
-        chans.add(e["channel"])
+        per_channel[e["channel"]] += 1
         uploads.append(e["vid"])
         reasons[e["vid"]] = {"kind": "upload", "text": "New from a channel you follow" if st.is_new(e["vid"])
                              else "From a channel you follow"}
-    queue = nexts + uploads
-    used |= set(queue)
+    used |= set(uploads)
 
-    # 3. Picked for you: score-weighted sampling; followed channels get up to ~30% of the weight, and videos
-    #    close to the user's likes weigh up to 15x more (close to dislikes: down to 0.2x). Topics the user asked
-    #    for more of weigh TOPIC_MORE times more, those they asked for less of TOPIC_LESS.
-    types = types or DEFAULT_TYPES
-    cands = []
-    for v in VIDEOS:
-        vid = v["vid"]
-        if (vid in done or vid in DUPES or vid in used or v["shelf_life"] == "news"
-                or v["hn"]["recommenders"] == 0 or META.get(vid, {}).get("gone") or v["channel"] in st.quiet
-                or not passes(vid, st, types=types, **flt)):
-            continue
-        pull = min(15.0, max(0.2, math.exp(TASTE_PULL * tst["aff"].get(vid, 0))))
-        cands.append((vid, v["score"] ** 1.5 * pull * topic_pull(topic_weight(vid, st)), v["channel"] in st.follows))
-    w_f = sum(w for _, w, f in cands if f)
-    w_r = sum(w for _, w, f in cands if not f)
-    share = min(0.3, 0.08 * len(st.follows))
-    boost = min(200.0, max(1.0, share * w_r / w_f)) if w_f else 1.0
-    ranked = sorted(cands, key=lambda x: rnd(seed, x[0]) ** (1 / (x[1] * (boost if x[2] else 1))), reverse=True)
-    per_channel, per_area, picks = Counter(), Counter(), []
-    for vid, _, followed in ranked:
-        if len(picks) >= HOME_PICKS:
+    # 3. The back catalogs of followed channels: older videos, sampled by how much they were watched on YouTube
+    #    and how much the user's own likes, watching and saving lean towards the channel; one per channel, and
+    #    none from a channel that already has a recent upload above.
+    pull = channel_pull(st)
+    old = [e for e in mine if e["vid"] not in used and (e["published"] or "") < recent]
+    ranked = sorted(old, key=lambda e: rnd(seed + "ca", e["vid"]) ** (
+        1 / (math.log10((e["views"] or 0) + 10) ** 2 * pull.get(e["channel"], 1.0))), reverse=True)
+    catalog = []
+    for e in ranked:
+        if len(catalog) >= HOME_CATALOG:
             break
-        ch, a = V[vid]["channel"], primary_area(vid)[0]
-        if per_channel[ch] >= 1 or (not (area or cat) and per_area[a] >= 2):
+        if per_channel[e["channel"]]:
             continue
-        per_channel[ch] += 1
-        per_area[a] += 1
-        picks.append(vid)
-        if followed:
-            reasons[vid] = {"kind": "following", "text": "You follow this channel"}
-        elif tst["aff"].get(vid, 0) >= 0.4 and taste_reason(tst, vid, weak=False):
-            reasons[vid] = taste_reason(tst, vid, weak=False)
-        elif topic_weight(vid, st) > 0 and topic_reason(vid, st):
-            reasons[vid] = topic_reason(vid, st)
-    used |= set(picks)
+        per_channel[e["channel"]] += 1
+        catalog.append(e["vid"])
+        reasons[e["vid"]] = {"kind": "catalog", "text": "From the back catalog of a channel you follow"}
+    used |= set(catalog)
 
-    # 4. Branch out: good videos the taste model does not lean towards, from the topic areas the user has
-    #    watched and liked least, one per area. Skipped under a topic filter, which already says where to look.
-    branch = []
-    if not (area or cat):
-        seen_areas = Counter(primary_area(v)[0] for v in set(st.watched) | {v for v, r in st.ratings.items() if r > 0}
-                             if v in V)
-        far = []
-        for vid, _, followed in cands:
-            if (followed or vid in used or tst["aff"].get(vid, 0) > BRANCH_MAX_AFFINITY
-                    or topic_weight(vid, st) < 0):  # "less of this" is not a place to branch out to
-                continue
-            w = V[vid]["score"] ** 1.5 / (1 + seen_areas[primary_area(vid)[0]]) ** 2
-            far.append((rnd(seed + "br", vid) ** (1 / w), vid))
-        got = set()
-        for _, vid in sorted(far, reverse=True):
-            a, name = primary_area(vid)
-            if a in got or a == "-":
-                continue
-            got.add(a)
-            branch.append(vid)
-            reasons[vid] = {"kind": "branch", "text": f"Outside your usual: {name}", "area": a}
-            if len(branch) >= HOME_BRANCH:
-                break
+    # 4. From channels you might like: one recent upload each from a few of the suggested channels, the better
+    #    suggestions more often.
+    by_cid = defaultdict(list)
+    for e in st.videos.values():
+        if e["upload"] and e["channel_id"] and e["vid"] not in done and e["vid"] not in used and fits(e):
+            by_cid[e["channel_id"]].append(e["vid"])
+    cands = []
+    for s in suggestions(st)[:SUGGEST_CHANNELS]:
+        if by_cid[s["cid"]]:
+            vid = max(by_cid[s["cid"]], key=lambda v: rnd(seed + "sg", v))
+            cands.append((rnd(seed + "sc", s["cid"]) ** (1 / s["score"]), vid, s))
+    sugg = []
+    for _, vid, s in sorted(cands, key=lambda x: x[0], reverse=True)[:HOME_SUGGEST]:
+        sugg.append(vid)
+        reasons[vid] = {"kind": "suggest", "text": suggest_why(s, short=True), "discover": True}
 
     def out(vids):
         return [dict(card(v, st), reason=reasons.get(v)) for v in vids]
     for v in cont:
         reasons.setdefault(v, {"kind": "continue", "text": "Continue watching"})
 
-    # The large pick: most days the best suggestion, some days a new upload or a branch-out video instead.
+    # The large pick: most days one from the back catalogs, some days a new upload or a suggestion instead.
     new_ups = [v for v in uploads if st.is_new(v)]
     r = rnd(seed, "lead")
-    lead = (new_ups[:1] if new_ups and r < 0.25 else branch[:1] if branch and r > 0.85 else []) or picks[:1] or branch[:1]
-    rest = [[v for v in xs if v not in lead] for xs in (cont, nexts, uploads, picks, branch)]
+    lead = ((new_ups[:1] if new_ups and r < 0.3 else sugg[:1] if sugg and r > 0.85 else [])
+            or catalog[:1] or uploads[:1] or sugg[:1])
+    rest = [[v for v in xs if v not in lead] for xs in (cont, nexts, uploads, catalog, sugg)]
 
     # Then a single grid, dealt like a riffle: each list keeps its own order, but they are interleaved by a
     # draw per video, so the kinds mix differently each day. The user's own things lean towards the top.
@@ -887,37 +1010,17 @@ async def cloudflare_access(request: Request, call_next):
     return await call_next(request)
 
 
-# what /api/boot says about the library itself, counted once: videos per area and category, content types by frequency
-AREA_N = Counter(a for v in VIDEOS for a in {x["area"] for x in v["categories"]})
-CAT_N = Counter(x["id"] for v in VIDEOS for x in v["categories"])
-TYPES = [t for t, _ in Counter(v["content_type"] for v in VIDEOS).most_common()]
-
-
-def split_types(s):
-    t = {x for x in (s or "").split(",") if x}
-    return t or None
-
-
 @app.get("/api/boot")
 def boot():
-    load_meta()
     with db() as c:
         st = snapshot(c)
-        areas = [{"id": a["id"], "name": a["name"], "count": AREA_N[a["id"]], "w": st.topics.get(a["id"], 0),
-                  "categories": [{"id": x["id"], "name": x["name"], "count": CAT_N[x["id"]],
-                                  "w": st.topics.get(x["id"], 0)}
-                                 for x in a["categories"]]} for a in TAXONOMY["areas"]]
-        new_by = Counter(e["channel"] for e in st.extra.values() if st.is_new(e["vid"]))
+        new_by = Counter(e["channel"] for e in st.videos.values() if st.is_new(e["vid"]))
         pls = []
         for p in playlist_rows(c):
             vids = [v for v in p["vids"] if st.available(v)]
             pls.append({"id": p["id"], "name": p["name"], "total": len(vids),
                         "done": sum(v in st.watched for v in vids)})
-        return {"areas": areas,
-                "types": TYPES,
-                "has_meta": sum(1 for m in META.values() if m.get("dur")),
-                "has_key": bool(os.environ.get("YOUTUBE_API_KEY")),
-                "total": len(VIDEOS), "watched": sum(v in V for v in st.watched),
+        return {"has_key": has_key(),
                 "settings": st.settings, "home_max_len": st.home_max_len, "watch_later": st.later_id,
                 "speed": st.speed, "dl_quality": st.dl_quality, "sb": st.sb,
                 "sb_cats": {k: {"name": d[0], "color": d[2]} for k, d in SB_CATS.items()},
@@ -928,11 +1031,10 @@ def boot():
 
 
 @app.get("/api/mix")
-def mix(area: str = "", cat: str = "", len: str = "", type: str = ""):
-    load_meta()
+def mix(len: str = ""):
     maybe_refresh_in_background()
     with db() as c:
-        return build_mix(c, area, cat, len, split_types(type))
+        return build_mix(c, len)
 
 
 @app.post("/api/reshuffle")
@@ -944,39 +1046,27 @@ def reshuffle():
     return {"ok": True}
 
 
-GEM_MIN_RECS, GEM_MAX_VIEWS = 2, 250_000  # a hidden gem: several HN recommenders, few YouTube views
-
-
-def own_extra(e, st):
-    """Is this video from outside the library one of the user's own: an upload of a followed channel, in a
-    playlist, watched or rated? (The rest are leftovers of YouTube searches.)"""
-    vid = e["vid"]
-    return bool((e["upload"] and e["channel"] in st.follows) or vid in st.in_pl or vid in st.watched or vid in st.ratings)
-
-
-_xwords = {}  # (vid, title, channel) -> word sets of a video from outside the library
+_vwords = {}  # (vid, title, channel) -> the word sets search matches against
 
 
 def match(vid, toks, st):
-    """Relevance of a library video or of one of the user's own outside videos to the words of a search."""
-    if vid in V:
-        return relevance(toks, WORDS[vid]) if all(t in BLOB[vid] for t in toks) else 0.0
-    e = st.extra.get(vid)
-    if not e or not own_extra(e, st):
+    """Relevance of one of the user's own videos to the words of a search."""
+    e = st.videos.get(vid)
+    if not e or not st.own(vid):
         return 0.0
     key = (vid, e["title"], e["channel"])
-    if key not in _xwords:
+    if key not in _vwords:
         t = words(e["title"])
-        _xwords[key] = (frozenset(t), frozenset(words(e["channel"])), frozenset(), " ".join(t))
-    return relevance(toks, _xwords[key])
+        _vwords[key] = (frozenset(t), frozenset(words(e["channel"])), " ".join(t))
+    return relevance(toks, _vwords[key])
 
 
 def respell(toks, st):
-    """For a search that found nothing: each word that no title, channel or topic contains is replaced by the
-    closest word that one does, the commoner the better. Returns the words unchanged when there is nothing close."""
-    vocab = Counter(VOCAB)
-    for e in st.extra.values():
-        if own_extra(e, st):
+    """For a search that found nothing: each word that no title or channel contains is replaced by the closest
+    word that one does, the commoner the better. Returns the words unchanged when there is nothing close."""
+    vocab = Counter()
+    for e in st.videos.values():
+        if st.own(e["vid"]):
             vocab.update(set(words(e["title"]) + words(e["channel"])))
     pool = [w for w in vocab if len(w) >= 3]
     out = []
@@ -987,47 +1077,30 @@ def respell(toks, st):
 
 
 @app.get("/api/videos")
-def videos(q: str = "", area: str = "", cat: str = "", len: str = "", type: str = "",
-           channel: str = "", unwatched: int = 0, page: int = 1, sort: str = ""):
-    load_meta()
-    types = split_types(type)
-    q = "" if channel or area or cat else q.strip()[:200]
+def videos(q: str = "", len: str = "", channel: str = "", unwatched: int = 0, page: int = 1, sort: str = ""):
+    """A search of the user's own videos (q), a channel's page (every video of it the app knows), or, with neither,
+    all of the user's own videos. Newest first, or best match first for a search; sort "date" or "views"."""
+    q = "" if channel else q.strip()[:200]
     with db() as c:
         st = snapshot(c)
 
     def scan(toks):
         hits, rel = [], {}
-        for v in VIDEOS:  # already best-scored first
-            vid = v["vid"]
-            if vid in DUPES or vid in st.hidden or META.get(vid, {}).get("gone"):
+        for e in st.videos.values():
+            vid = e["vid"]
+            if vid in st.hidden or ((unwatched or st.hide_watched) and vid in st.watched) or not passes(vid, st, len):
                 continue
-            if channel and v["channel"] != channel:
-                continue
-            if (unwatched or st.hide_watched) and vid in st.watched:
+            if channel:
+                if e["channel"] != channel:
+                    continue
+            elif not st.own(vid):
                 continue
             if toks:
                 r = match(vid, toks, st)
                 if not r:
                     continue
-                rel[vid] = r + 0.5 * math.log1p(v["score"]) / math.log1p(SCORE_MAX)
-            if sort == "recent" and vid not in LAST_REC:
-                continue
-            if sort == "gems" and not (v["hn"]["recommenders"] >= GEM_MIN_RECS
-                                       and (META.get(vid, {}).get("views") or GEM_MAX_VIEWS) < GEM_MAX_VIEWS):
-                continue
-            if passes(vid, st, area, cat, len, types):
-                hits.append(vid)
-        if toks and not types and sort not in ("recent", "gems"):
-            # a search also covers the user's own videos from outside the library: uploads of followed channels,
-            # playlist entries, anything watched or rated
-            for e in st.extra.values():
-                vid = e["vid"]
-                if vid in st.hidden or ((unwatched or st.hide_watched) and vid in st.watched) or not passes(vid, st, length=len):
-                    continue
-                r = match(vid, toks, st)
-                if r:
-                    rel[vid] = r + 0.4
-                    hits.append(vid)
+                rel[vid] = r
+            hits.append(vid)
         return hits, rel
 
     toks, corrected = words(q), None
@@ -1037,45 +1110,38 @@ def videos(q: str = "", area: str = "", cat: str = "", len: str = "", type: str 
         if fixed != toks:
             hits, rel = scan(fixed)
             corrected = " ".join(fixed) if hits else None
-
-    def meta_of(vid, k):
-        return (META.get(vid, {}).get(k) if vid in V else st.extra[vid]["published" if k == "pub" else k])
-    # sorts are stable, so ties keep the best-scored-first order
-    if sort == "recent":
-        hits.sort(key=lambda vid: LAST_REC[vid], reverse=True)
-    elif sort == "date":  # newest upload first; unknown dates last
-        hits.sort(key=lambda vid: meta_of(vid, "pub") or "", reverse=True)
-    elif sort == "views":
-        hits.sort(key=lambda vid: meta_of(vid, "views") or 0, reverse=True)
-    elif sort == "gems":  # much HN love for few YouTube views
-        hits.sort(key=lambda vid: V[vid]["score"] / math.log10(META[vid]["views"] + 100) ** 2, reverse=True)
-    elif toks:  # a search: best match first
+    # sorts are stable: newest first, then by what was asked for
+    hits.sort(key=lambda vid: st.videos[vid]["published"] or "", reverse=True)
+    if sort == "views":
+        hits.sort(key=lambda vid: st.videos[vid]["views"] or 0, reverse=True)
+    elif toks and sort != "date":  # a search: best match first
         hits.sort(key=lambda vid: rel[vid], reverse=True)
-    if channel:  # uploads from outside the HN data, newest first, after the HN picks
-        ups = [e for e in st.extra.values() if e["channel"] == channel and e["upload"]
-               and e["vid"] not in st.hidden and passes(e["vid"], st, area, cat, len)
-               and not ((unwatched or st.hide_watched) and e["vid"] in st.watched)]
-        hits += [e["vid"] for e in sorted(ups, key=lambda e: e["published"] or "", reverse=True)]
 
     def out(vid):
         d = card(vid, st)
-        if toks and vid not in V:  # say why a video from outside the library is among the results
+        if toks:  # say why a video is among the results
             if vid in st.in_pl:
                 d["reason"] = {"kind": "own", "text": f"In your playlist: {st.in_pl[vid][1]}", "playlist": st.in_pl[vid][0]}
-            elif d.get("upload") and d["followed"]:
+            elif d["upload"] and d["followed"]:
                 d["reason"] = {"kind": "own", "text": "From a channel you follow"}
         return d
     per = 48
     pages = max(1, -(-hits.__len__() // per))
     page = max(1, min(page, pages))
+    ch = None
+    if channel:
+        cid = st.follows.get(channel) or next((e["channel_id"] for e in st.videos.values()
+                                               if e["channel"] == channel and e["channel_id"]), None)
+        s = next((s for s in suggestions(st) if s["cid"] == cid), None) if channel not in st.follows else None
+        ch = {"name": channel, "cid": cid, "followed": channel in st.follows, "quiet": channel in st.quiet,
+              "why": suggest_why(s) if s else None}
     return {"total": hits.__len__(), "page": page, "pages": pages, "corrected": corrected,
-            "items": [out(v) for v in hits[(page - 1) * per: page * per]],
-            "channel": {"name": channel, "followed": channel in st.follows, "quiet": channel in st.quiet} if channel else None}
+            "items": [out(v) for v in hits[(page - 1) * per: page * per]], "channel": ch}
 
 
 def forget_old_searches(c):
-    """Drop searches older than YT_SEARCH_KEEP, and the videos only they brought in: extras that are in no
-    playlist, were never started, watched, rated or hidden, and are in no search still kept."""
+    """Drop searches older than YT_SEARCH_KEEP, and the videos only they brought in: ones that are in no
+    playlist, were never started, watched, rated or hidden, are no channel's upload, and are in no search still kept."""
     old = c.execute("select vids from ytsearch where ts < ?", (time.time() - YT_SEARCH_KEEP,)).fetchall()
     if not old:
         return
@@ -1085,26 +1151,26 @@ def forget_old_searches(c):
         gone -= set(json.loads(r[0]))
     for t in ("items", "watched", "ratings", "hidden", "progress"):
         gone -= {r[0] for r in c.execute(f"select vid from {t}")}
-    c.executemany("delete from extra where vid=? and upload=0", [(v,) for v in gone])
-    c.execute("delete from descs where vid not in (select vid from extra)")
+    c.executemany("delete from videos where vid=? and upload=0", [(v,) for v in gone])
+    c.execute("delete from descs where vid not in (select vid from videos)")
 
 
 def youtube_search(c, q):
-    """Video ids YouTube returns for q, best first, without live streams and Shorts-length clips. Results from
-    outside the HN data are stored as extras so they can be opened and played like any other video."""
+    """Video ids YouTube returns for q, best first, without live streams and Shorts-length clips. They are stored
+    as videos so they can be opened and played like any other."""
     key = " ".join(q.lower().split())
     row = c.execute("select vids, ts from ytsearch where q=?", (key,)).fetchone()
     if row and row["ts"] > time.time() - YT_SEARCH_FRESH:
         return json.loads(row["vids"])
     r = yt("search", part="id", type="video", q=q, maxResults=50)  # 100 quota units
     ids = list(dict.fromkeys(i["id"]["videoId"] for i in r.get("items", []) if i.get("id", {}).get("videoId")))
-    known = {r["vid"]: r["dur"] for r in c.execute("select vid, dur from extra")}
-    need = [v for v in ids if v not in V and v not in known]
+    known = {r["vid"]: r["dur"] for r in c.execute("select vid, dur from videos")}
+    need = [v for v in ids if v not in known]
     for vid, i in (fetch_video_info(need) if need else {}).items():
-        if i["dur"] >= MIN_UPLOAD_SECONDS and not i["live"]:
-            add_extra(c, vid, i)
+        if playable(i):
+            add_video(c, vid, i)
             known[vid] = i["dur"]
-    vids = [v for v in ids if v in V or (known.get(v) or 0) >= MIN_UPLOAD_SECONDS]
+    vids = [v for v in ids if (known.get(v) or 0) >= MIN_UPLOAD_SECONDS]
     c.execute("insert into ytsearch(q, vids, ts) values(?,?,?) on conflict(q) do update set vids=excluded.vids, ts=excluded.ts",
               (key, json.dumps(vids), time.time()))
     forget_old_searches(c)
@@ -1113,24 +1179,19 @@ def youtube_search(c, q):
 
 @app.get("/api/ytsearch")
 def ytsearch(q: str = "", len: str = ""):
-    """General YouTube results for a search, shown under the app's own results. Videos that the search above
-    already lists (see match()) are left out; other library videos YouTube finds are kept."""
+    """General YouTube results for a search, shown under the user's own. Videos the search above already lists
+    (see match()) are left out."""
     q = q.strip()[:200]
     if not q:
         return {"items": []}
-    load_meta()
     toks = words(q)
     with db() as c:
         vids = youtube_search(c, q)
         st = snapshot(c)
     items = []
     for vid in vids:
-        if vid in st.hidden or (st.hide_watched and vid in st.watched) or not passes(vid, st, length=len):
-            continue
-        if vid in V:
-            if vid in DUPES or META.get(vid, {}).get("gone"):
-                continue
-        elif vid not in st.extra:
+        if (vid not in st.videos or vid in st.hidden or (st.hide_watched and vid in st.watched)
+                or not passes(vid, st, len)):
             continue
         if toks and match(vid, toks, st):
             continue  # the results above already list it
@@ -1140,10 +1201,9 @@ def ytsearch(q: str = "", len: str = ""):
 
 @app.get("/api/video/{vid}")
 def video(vid: str, pl: int | None = None):
-    load_meta()
     with db() as c:
         st = snapshot(c)
-        if not (vid in V or vid in st.extra):
+        if vid not in st.videos:
             raise HTTPException(404, "No such video")
         d = card(vid, st)
         d["in_playlists"] = [r[0] for r in c.execute("select playlist_id from items where vid=?", (vid,))]
@@ -1163,30 +1223,28 @@ def video(vid: str, pl: int | None = None):
             if nxt:
                 d["next_in"] = {"playlist": p["name"], "pid": p["id"], "vid": nxt, "title": card(nxt, st)["title"]}
                 break
-        if vid not in V:  # YouTube's own description, fetched the first time the video is opened (1 quota unit)
-            r = c.execute("select text from descs where vid=?", (vid,)).fetchone()
-            if r is None and os.environ.get("YOUTUBE_API_KEY"):
-                try:
-                    it = (yt("videos", part="snippet", id=vid).get("items") or [{}])[0]
-                    r = (it.get("snippet", {}).get("description") or "",)
-                    c.execute("insert or replace into descs(vid, text, ts) values(?,?,?)", (vid, r[0], time.time()))
-                except HTTPException:
-                    pass  # no description this time; the page works without
-            d["desc"] = r[0] if r else None
+        # YouTube's own description, fetched the first time the video is opened (1 quota unit)
+        r = c.execute("select text from descs where vid=?", (vid,)).fetchone()
+        if r is None and has_key():
+            try:
+                it = (yt("videos", part="snippet", id=vid).get("items") or [{}])[0]
+                r = (it.get("snippet", {}).get("description") or "",)
+                c.execute("insert or replace into descs(vid, text, ts) values(?,?,?)", (vid, r[0], time.time()))
+            except HTTPException:
+                pass  # no description this time; the page works without
+        d["desc"] = r[0] if r else None
     d["url"] = f"https://www.youtube.com/watch?v={vid}"
-    d["gone"] = bool(META.get(vid, {}).get("gone"))
-    if vid in V:
-        v = V[vid]
-        order = {"strong_rec": 0, "rec": 1, "reference": 2, "critical": 3, "joke": 4}
-        d.update(summary=v["summary"], tags=v.get("tags") or [], categories=v["categories"],
-                 level=v["level"], pub=META.get(vid, {}).get("pub"),
-                 mentions=[{"author": m["author"], "month": m["month"],
-                            "story": m["story_title"], "url": m["hn_url"],
-                            "text": m["text"][:700] + ("…" if len(m["text"]) > 700 else "")}
-                           for m in sorted(MENTIONS.get(vid, []), key=lambda m: order.get(m["stance"], 9))],
-                 related=[card(r, st) for r in RELATED.get(vid, [])
-                          if r in V and r not in DUPES and not META.get(r, {}).get("gone")
-                          and r not in st.hidden and not (st.hide_watched and r in st.watched)][:8])
+    e = st.videos[vid]
+    if not d["followed"] and e["channel_id"]:
+        s = next((s for s in suggestions(st) if s["cid"] == e["channel_id"]), None)
+        d["suggested"] = suggest_why(s) if s else None
+    d["cid"] = e["channel_id"]
+    # More from the same channel: what the user has not seen yet first, the most watched on YouTube first
+    more = [x for x in st.videos.values() if x["vid"] != vid and x["vid"] not in st.hidden
+            and ((x["channel_id"] and x["channel_id"] == e["channel_id"]) or x["channel"] == e["channel"])
+            and not (st.hide_watched and x["vid"] in st.watched)]
+    more.sort(key=lambda x: (x["vid"] in st.watched, -(x["views"] or 0)))
+    d["related"] = [card(x["vid"], st) for x in more[:8]]
     return d
 
 
@@ -1199,7 +1257,7 @@ def set_watched(vid: str, payload: dict = Body(default={})):
             c.execute("delete from progress where vid=? and ts <= ?", (vid, at))
         else:
             c.execute("delete from watched where vid=?", (vid,))
-        return {"watched": sum(r[0] in V for r in c.execute("select vid from watched"))}
+    return {"ok": True}
 
 
 @app.post("/api/progress/{vid}")
@@ -1216,7 +1274,7 @@ def set_progress(vid: str, payload: dict = Body(default={})):
         raise HTTPException(400, "pos, dur and played must be numbers")
     with db() as c:
         if dur:  # an upload found without the API key has no length until it is played
-            c.execute("update extra set dur=? where vid=? and dur is null", (int(dur), vid))
+            c.execute("update videos set dur=? where vid=? and dur is null", (int(dur), vid))
         if dur and 30 < pos < dur * 0.9:
             c.execute("insert into progress(vid, pos, dur, ts) values(?,?,?,?) on conflict(vid) do update set "
                       "pos=excluded.pos, dur=excluded.dur, ts=excluded.ts where excluded.ts >= progress.ts",
@@ -1245,7 +1303,6 @@ def set_intent(payload: dict = Body(default={})):
 def review():
     """The last seven days, for the user to judge: time actually played, what was finished and whether it was
     rated worth it, why they came, and where the time went. Compared with the seven days before."""
-    load_meta()
     today = date.today()
     days = [(today - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
     t0 = datetime.combine(today - timedelta(days=6), datetime.min.time()).timestamp()
@@ -1254,16 +1311,14 @@ def review():
         log = [tuple(r) for r in c.execute("select day, vid, secs from watchlog where day >= ?",
                                            ((today - timedelta(days=13)).isoformat(),))]
         intents = Counter(r[0] for r in c.execute("select intent from intents where ts >= ?", (t0,)))
-    per_day, by_area, by_channel, prev = Counter(), Counter(), Counter(), 0.0
+    per_day, by_channel, prev = Counter(), Counter(), 0.0
     for day, vid, secs in log:
         if day < days[0]:
             prev += secs
             continue
         per_day[day] += secs
-        ch = V[vid]["channel"] if vid in V else (st.extra.get(vid) or {}).get("channel")
-        by_channel[ch or "Unknown"] += secs
-        by_area[primary_area(vid)[1] or "Other"] += secs
-    done = sorted(((v, t) for v, t in st.watched.items() if t >= t0 and (v in V or v in st.extra)), key=lambda x: -x[1])
+        by_channel[(st.videos.get(vid) or {}).get("channel") or "Unknown"] += secs
+    done = sorted(((v, t) for v, t in st.watched.items() if t >= t0 and v in st.videos), key=lambda x: -x[1])
     rated = [st.ratings.get(v, 0) for v, _ in done]
 
     def top(cn):
@@ -1271,7 +1326,7 @@ def review():
     return {"days": [{"day": d, "secs": int(per_day[d])} for d in days], "total": int(sum(per_day.values())),
             "prev": int(prev), "finished": [card(v, st) for v, _ in done],
             "worth": sum(r > 0 for r in rated), "not_worth": sum(r < 0 for r in rated), "unrated": sum(r == 0 for r in rated),
-            "intents": {k: intents[k] for k in INTENTS}, "areas": top(by_area), "channels": top(by_channel)}
+            "intents": {k: intents[k] for k in INTENTS}, "channels": top(by_channel)}
 
 
 @app.post("/api/hide/{vid}")
@@ -1300,62 +1355,11 @@ def rate(vid: str, payload: dict = Body(default={})):
 
 @app.get("/api/liked")
 def liked():
-    load_meta()
     with db() as c:
         st = snapshot(c)
         rows = [tuple(r) for r in c.execute("select vid, rating from ratings order by ts desc")]
-    rows = [(v, r) for v, r in rows if v in V or v in st.extra]
+    rows = [(v, r) for v, r in rows if v in st.videos]
     return {"items": [card(v, st) for v, r in rows if r > 0], "disliked": [card(v, st) for v, r in rows if r < 0]}
-
-
-@app.get("/api/foryou")
-def foryou(area: str = "", cat: str = "", len: str = "", type: str = ""):
-    """Unwatched HN videos closest to the user's likes and to the topics they asked for more of, with at most
-    3 per channel and 6 per liked video."""
-    load_meta()
-    types = split_types(type)
-    with db() as c:
-        st = snapshot(c)
-    t = taste(st)
-    ranked = []
-    for v in VIDEOS:
-        vid = v["vid"]
-        tw = topic_weight(vid, st)
-        if ((vid not in t["why"] and tw <= 0) or vid in st.watched or vid in st.hidden or vid in st.ratings
-                or vid in DUPES or v["shelf_life"] == "news" or v["hn"]["recommenders"] == 0
-                or META.get(vid, {}).get("gone") or not passes(vid, st, area, cat, len, types)):
-            continue
-        ranked.append((t["aff"].get(vid, 0) + 0.3 * tw + 0.04 * math.log(max(v["score"], 1)), vid))
-    ranked.sort(reverse=True)
-    per_channel, per_source, items = Counter(), Counter(), []
-    for _, vid in ranked:
-        ch, source = V[vid]["channel"], t["why"].get(vid, (None, None))[1]
-        if per_channel[ch] >= 3 or (source and per_source[source] >= 6):
-            continue
-        per_channel[ch] += 1
-        per_source[source] += 1
-        items.append(dict(card(vid, st), reason=taste_reason(t, vid) or topic_reason(vid, st)))
-        if items.__len__() >= 48:
-            break
-    return {"items": items, "likes": sum(r > 0 for r in st.ratings.values()), "watched": sum(v in V for v in st.watched),
-            "topics": sum(w > 0 for w in st.topics.values())}
-
-
-TOPIC_IDS = {a["id"] for a in TAXONOMY["areas"]} | {x["id"] for a in TAXONOMY["areas"] for x in a["categories"]}
-
-
-@app.post("/api/topic")
-def set_topic(payload: dict = Body(...)):
-    """More (1) or less (-1) of a topic area or category on the home page and For You; 0 clears it."""
-    tid, w = payload.get("id"), payload.get("w", 0)
-    if tid not in TOPIC_IDS or w not in (1, 0, -1):
-        raise HTTPException(400, "unknown topic or weight")
-    with db() as c:
-        if w:
-            c.execute("insert into topics(id, w) values(?, ?) on conflict(id) do update set w=excluded.w", (tid, w))
-        else:
-            c.execute("delete from topics where id=?", (tid,))
-    return {"id": tid, "w": w}
 
 
 @app.post("/api/settings")
@@ -1409,7 +1413,7 @@ def dearrow(payload: dict = Body(...)):
     if not st.settings["dearrow"]:
         return {}
     vids = [v for v in dict.fromkeys(payload.get("vids") or [])
-            if isinstance(v, str) and (v in V or v in st.extra) and v not in st.da][:60]
+            if isinstance(v, str) and v in st.videos and v not in st.da][:60]
     with ThreadPoolExecutor(max_workers=8) as pool:
         got = {v: r for v, r in zip(vids, pool.map(dearrow_lookup, vids)) if r is not None}
     with db() as c:
@@ -1472,11 +1476,10 @@ def sponsor(vid: str):
 @app.post("/api/cards")
 def cards(payload: dict = Body(default={})):
     """Cards of the given videos, for those still known here; the phone fills in the rest from its own notes."""
-    load_meta()
     with db() as c:
         st = snapshot(c)
     vids = [v for v in payload.get("vids") or [] if isinstance(v, str)][:500]
-    return {"items": [card(v, st) for v in vids if st.available(v) or v in V]}
+    return {"items": [card(v, st) for v in vids if st.available(v)]}
 
 
 @app.get("/api/history")
@@ -1484,39 +1487,33 @@ def history():
     with db() as c:
         st = snapshot(c)
     # newest first, 300 at most; rows from a Takeout file without readable dates carry tiny timestamps and no day
-    rows = sorted(((v, t) for v, t in st.watched.items() if v in V or v in st.extra), key=lambda x: -x[1])[:300]
+    rows = sorted(((v, t) for v, t in st.watched.items() if v in st.videos), key=lambda x: -x[1])[:300]
     started = [v for v, _ in sorted(st.progress.items(), key=lambda x: -x[1]["ts"])
                if v not in st.watched and v not in st.hidden and st.available(v)]
     return {"items": [dict(card(v, st), when=datetime.fromtimestamp(t).strftime("%Y-%m-%d") if t > 86400 * 365 else "")
                       for v, t in rows],
             "started": [card(v, st) for v in started],
-            "hidden": [card(v, st) for v in st.hidden if v in V or v in st.extra]}
+            "hidden": [card(v, st) for v in st.hidden if v in st.videos]}
 
 
 # ---- channels
 
-@app.get("/api/channels")
-def channels(q: str = ""):
-    ql = q.lower().strip()
-    with db() as c:
-        st = snapshot(c)
-    names = [n for n in BY_CHANNEL if ql in n.lower()] if ql else list(BY_CHANNEL)
-    names.sort(key=lambda n: -len(BY_CHANNEL[n]))
-    return {"items": [{"name": n, "count": len(BY_CHANNEL[n]), "followed": n in st.follows} for n in names[:30]]}
-
-
 @app.post("/api/follow")
 def follow(payload: dict = Body(...)):
-    name = (payload.get("channel") or "").strip()
+    """Follow a channel (by the name its videos carry, with its channel id when the page knows it) or unfollow it.
+    An unfollowed channel's kept uploads are forgotten, unless it is among the suggestions."""
+    name, cid = (payload.get("channel") or "").strip(), payload.get("cid") or None
     if not name:
         raise HTTPException(400, "No channel given")
     with db() as c:
         if payload.get("follow", True):
             c.execute("insert or ignore into follows(channel, channel_id, ts) values(?,?,?)",
-                      (name, CHAN_ID.get(name), time.time()))
-            kv_set(c, "last_refresh", 0)  # pick up its uploads on the next mix
+                      (name, channel_id_for(c, name, cid), time.time()))
+            kv_set(c, "last_refresh", 0)  # pick up its uploads (and its back catalog) on the next mix
+            kv_set(c, "last_catalog", 0)
         else:
             c.execute("delete from follows where channel=?", (name,))
+            prune_channels(c, {s["cid"] for s in suggestions(State(c))[:SUGGEST_CHANNELS]})
     return {"ok": True}
 
 
@@ -1553,7 +1550,8 @@ def follow_url(payload: dict = Body(...)):
         c.execute("insert into follows(channel, channel_id, ts) values(?,?,?) "
                   "on conflict(channel) do update set channel_id=excluded.channel_id",
                   (it["snippet"]["title"], it["id"], time.time()))
-        kv_set(c, "last_refresh", 0)
+        kv_set(c, "last_refresh", 0)  # pick up its uploads (and its back catalog) on the next mix
+        kv_set(c, "last_catalog", 0)
     return {"channel": it["snippet"]["title"]}
 
 
@@ -1571,12 +1569,6 @@ def parse_subs(text):
     return list(out.items())
 
 
-def subs_names(pairs):
-    """Follows are keyed by channel name, so a subscription to a channel in the HN data takes the name used there."""
-    by_cid = {cid: n for n, cid in CHAN_ID.items()}
-    return [(cid, by_cid.get(cid) or title) for cid, title in pairs]
-
-
 def follow_subs(c, subs):
     """Follow the (channel id, name) pairs not followed yet; returns how many that was."""
     st = snapshot(c)
@@ -1585,29 +1577,29 @@ def follow_subs(c, subs):
     c.executemany("insert or ignore into follows(channel, channel_id, ts) values(?,?,?)",
                   [(n, cid, time.time()) for n, cid in new.items()])
     if new:
-        kv_set(c, "last_refresh", 0)  # pick up their uploads on the next mix
+        kv_set(c, "last_refresh", 0)  # pick up their uploads (and back catalogs) on the next mix
+        kv_set(c, "last_catalog", 0)
     return len(new)
 
 
 @app.get("/api/following")
 def following():
-    load_meta()
     with db() as c:
         st = snapshot(c)
         checked = {r[0]: r[1] for r in c.execute("select channel, checked_ts from follows")}
-    chans = []
-    for n in sorted(st.follows, key=str.lower):
-        vids = [v for v in BY_CHANNEL.get(n, []) if v not in DUPES]
-        chans.append({"name": n, "hn": len(vids), "unwatched": sum(v not in st.watched for v in vids),
-                      "new": sum(st.is_new(e["vid"]) for e in st.extra.values() if e["channel"] == n),
-                      "checked": bool(checked.get(n)), "quiet": n in st.quiet})
-    ups = sorted((e for e in st.extra.values() if e["upload"] and e["channel"] in st.follows
-                  and e["vid"] not in st.watched and e["vid"] not in st.hidden),
+    n, unseen, new = Counter(), Counter(), Counter()
+    for e in st.videos.values():
+        if e["upload"] and e["channel"] in st.follows:
+            n[e["channel"]] += 1
+            unseen[e["channel"]] += e["vid"] not in st.watched
+            new[e["channel"]] += st.is_new(e["vid"])
+    chans = [{"name": ch, "videos": n[ch], "unwatched": unseen[ch], "new": new[ch], "checked": bool(checked.get(ch)),
+              "quiet": ch in st.quiet} for ch in sorted(st.follows, key=str.lower)]
+    recent = (date.today() - timedelta(days=RECENT_DAYS)).isoformat()
+    ups = sorted((e for e in st.videos.values() if e["upload"] and e["channel"] in st.follows
+                  and (e["published"] or "") >= recent and e["vid"] not in st.watched and e["vid"] not in st.hidden),
                  key=lambda e: e["published"] or "", reverse=True)[:60]
-    picks = [v["vid"] for v in VIDEOS if v["channel"] in st.follows and v["vid"] not in st.watched
-             and v["vid"] not in st.hidden and v["vid"] not in DUPES and not META.get(v["vid"], {}).get("gone")][:60]
-    return {"channels": chans, "uploads": [card(e["vid"], st) for e in ups],
-            "picks": [card(v, st) for v in picks]}
+    return {"channels": chans, "uploads": [card(e["vid"], st) for e in ups]}
 
 
 @app.post("/api/refresh_uploads")
@@ -1615,8 +1607,54 @@ def api_refresh_uploads():
     return refresh_uploads()
 
 
+@app.get("/api/discover")
+def discover():
+    """The suggested channels, each with why and a few of its videos (newest first, unwatched ones first), and the
+    channels the user said "not interested" to."""
+    with db() as c:
+        st = snapshot(c)
+        checked = bool(kv_get(c, "last_suggest"))
+    by_cid = defaultdict(list)
+    for e in st.videos.values():
+        if e["channel_id"] and e["vid"] not in st.hidden:
+            by_cid[e["channel_id"]].append(e)
+    out = []
+    for s in suggestions(st)[:SUGGEST_CHANNELS]:
+        vids = sorted(by_cid[s["cid"]], key=lambda e: (-e["upload"], e["published"] or ""), reverse=True)
+        vids.sort(key=lambda e: e["vid"] in st.watched)
+        name = s["name"] or (vids[0]["channel"] if vids else None)
+        if not name:
+            continue  # featured by a followed channel, not looked at yet
+        out.append({"cid": s["cid"], "name": name, "why": suggest_why(s), "followed": False,
+                    "items": [card(e["vid"], st) for e in vids[:4]]})
+    dismissed = sorted(({"cid": x, "name": r["name"] or x} for x, r in st.suggest.items() if r["dismissed"]),
+                       key=lambda r: r["name"].lower())
+    return {"channels": out, "dismissed": dismissed, "checked": checked}
+
+
+@app.post("/api/suggest/dismiss")
+def suggest_dismiss(payload: dict = Body(...)):
+    """"Not interested" in a suggested channel (dismissed true), or take that back."""
+    cid = payload.get("cid")
+    if not isinstance(cid, str) or not re.fullmatch(r"UC[\w-]{22}", cid):
+        raise HTTPException(400, "No channel given")
+    with db() as c:
+        c.execute("insert into suggest(cid, name, dismissed) values(?,?,?) on conflict(cid) do update set "
+                  "dismissed=excluded.dismissed, name=coalesce(suggest.name, excluded.name)",
+                  (cid, payload.get("name"), 1 if payload.get("dismissed", True) else 0))
+    return {"ok": True}
+
+
+@app.post("/api/suggest/refresh")
+def suggest_refresh():
+    """Discover's "Look again": what followed channels feature, and the suggested channels' latest uploads."""
+    with db() as c:
+        kv_set(c, "last_suggest_try", time.time())
+    return refresh_suggest(force=True)
+
+
 def yt_key_check():
-    if not os.environ.get("YOUTUBE_API_KEY"):
+    if not has_key():
         raise HTTPException(400, "This needs a YouTube API key: start the app with YOUTUBE_API_KEY set (see Settings).")
 
 
@@ -1628,7 +1666,7 @@ def playlist_detail(c, pid, st=None):
         raise HTTPException(404, "No such playlist")
     st = st or snapshot(c)
     vids = [r[0] for r in c.execute("select vid from items where playlist_id=? order by pos", (pid,))]
-    pending = sum(v not in V and v not in st.extra for v in vids)  # imported without a key: no details yet
+    pending = sum(v not in st.videos for v in vids)  # imported without a key: no details yet
     vids = [v for v in vids if st.available(v)]
     nxt = next((v for v in vids if v not in st.watched), None)
     return {"id": p["id"], "name": p["name"], "yt_id": p["yt_id"], "next": nxt, "pending": pending,
@@ -1638,7 +1676,6 @@ def playlist_detail(c, pid, st=None):
 
 @app.get("/api/playlists")
 def playlists():
-    load_meta()
     with db() as c:
         out, st = [], snapshot(c)  # one snapshot for all of them
         for r in c.execute("select id from playlists order by ts").fetchall():
@@ -1803,7 +1840,7 @@ def playlists_preview(c, st, lists):
         pid = takeout_match(c, p)
         have = {r[0] for r in c.execute("select vid from items where playlist_id=?", (pid,))} if pid else set()
         out.append({"i": i, "name": p["name"], "total": len(p["vids"]),
-                    "unknown": sum(v not in V and v not in st.extra for v in p["vids"]),
+                    "unknown": sum(v not in st.videos for v in p["vids"]),
                     "existing": pid, "new": sum(v not in have for v in p["vids"])})
     out.sort(key=lambda p: (p["existing"] is not None and not p["new"], p["name"].lower()))
     return out
@@ -1811,12 +1848,12 @@ def playlists_preview(c, st, lists):
 
 def import_playlists(c, lists):
     """Add Takeout playlists, merging each into the playlist takeout_match() finds."""
-    has_key = bool(os.environ.get("YOUTUBE_API_KEY"))
+    key = has_key()
     out = {"created": 0, "updated": 0, "videos": 0, "unavailable": 0, "pending": 0, "ids": []}
-    # Without a key the videos from outside the HN data are stored anyway; they stay out of sight until
-    # a later sync (playlist page) fetches their details.
-    dead = learn_videos(c, [v for p in lists for v in p["vids"]]) if has_key else set()
-    known = {r[0] for r in c.execute("select vid from extra")}
+    # Without a key the videos not known yet are stored anyway; they stay out of sight until a later sync
+    # (playlist page) fetches their details.
+    dead = learn_videos(c, [v for p in lists for v in p["vids"]]) if key else set()
+    known = {r[0] for r in c.execute("select vid from videos")}
     for p in lists:
         vids = [v for v in p["vids"] if v not in dead]
         out["unavailable"] += len(p["vids"]) - len(vids)
@@ -1836,14 +1873,13 @@ def import_playlists(c, lists):
             out["created"] += 1
         set_items(c, pid, order + add)
         out["videos"] += len(add)
-        out["pending"] += sum(v not in V and v not in known for v in add)
+        out["pending"] += sum(v not in known for v in add)
         out["ids"].append(pid)
     return out
 
 
 @app.get("/api/playlists/{pid}")
 def playlist_get(pid: int):
-    load_meta()
     with db() as c:
         return playlist_detail(c, pid)
 
@@ -2051,7 +2087,6 @@ def takeout_get(token):
 
 @app.get("/api/takeout/summary")
 def takeout_summary(token: str):
-    load_meta()
     t = takeout_get(token)
     lists, likes = takeout_parts(t)
     hist = t["history"]
@@ -2064,17 +2099,15 @@ def takeout_summary(token: str):
         if hist:
             dated = sorted(ts for ts in hist.values() if ts > 86400 * 365)
             day = lambda ts: datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-            out["history"] = {"videos": len(hist), "library": sum(v in V for v in hist),
-                              "new": sum(v not in st.watched for v in hist),
+            out["history"] = {"videos": len(hist), "new": sum(v not in st.watched for v in hist),
                               "first": day(dated[0]) if dated else None, "last": day(dated[-1]) if dated else None}
         if likes:
             new = [v for v in likes if v not in st.ratings]
             out["likes"] = {"videos": len(likes), "new": len(new)}
         if t["subs"]:
             ids = set(st.follows.values())
-            items = [{"id": cid, "name": n, "hn": sum(v not in DUPES for v in BY_CHANNEL.get(n, [])),
-                      "followed": n in st.follows or cid in ids} for cid, n in subs_names(list(t["subs"].items()))]
-            items.sort(key=lambda i: (i["followed"], -i["hn"], i["name"].lower()))
+            items = [{"id": cid, "name": n, "followed": n in st.follows or cid in ids} for cid, n in t["subs"].items()]
+            items.sort(key=lambda i: (i["followed"], i["name"].lower()))
             out["subs"] = items
         if lists:
             out["playlists"] = playlists_preview(c, st, lists)
@@ -2084,7 +2117,6 @@ def takeout_summary(token: str):
 @app.post("/api/takeout/import")
 def takeout_import(payload: dict = Body(...)):
     """Bring in the parts asked for: history and likes (true/false), subs (channel ids), playlists (indexes)."""
-    load_meta()
     token = payload.get("token")
     t = takeout_get(token)
     lists, likes = takeout_parts(t)
@@ -2102,7 +2134,7 @@ def takeout_import(payload: dict = Body(...)):
                           [(v, now - i) for i, v in enumerate(likes)])
             out["liked"] = c.execute("select count(*) from ratings").fetchone()[0] - before
         want = set(payload.get("subs") or [])
-        subs = [(cid, n) for cid, n in subs_names(list(t["subs"].items())) if cid in want]
+        subs = [(cid, n) for cid, n in t["subs"].items() if cid in want]
         if subs:
             out["followed"] = follow_subs(c, subs)
         pick = {i for i in payload.get("playlists") or [] if isinstance(i, int)}

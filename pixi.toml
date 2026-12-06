@@ -7,15 +7,13 @@ platforms = ["linux-64"]
 python = "3.13.*"
 fastapi = "*"
 uvicorn = "*"
-numpy = ">=2.5.4,<3"
 pyjwt = "*"          # the Cloudflare Access check (access.py), on the server
 cryptography = "*"   # RS256 for PyJWT
 
 [tasks]
 start = { cmd = "python server.py", description = "Run a local copy at http://127.0.0.1:8780 (PT_PORT), restarting on code changes" }
-fetch-meta = "python fetch_youtube_meta.py"
 deploy = { cmd = "git push server main", description = "Deploy to the VPS: its post-receive hook rebuilds and restarts the container" }
-backup = { cmd = "bash scripts/pull_server_backup.sh", description = "Pull a consistent copy of the server's state.db and metadata into server-backup/" }
+backup = { cmd = "bash scripts/pull_server_backup.sh", description = "Pull a consistent copy of the server's state.db into server-backup/" }
 pull-state = { cmd = "bash scripts/pull_state.sh", description = "Replace the local state.db with a fresh copy of the server's, to work against" }
 # Android (the .debug appId installs next to the released app). Releases come from CI, see .github/workflows/android.yml.
 apk = { cmd = "./gradlew assembleDebug", cwd = "android", description = "Build the debug APK" }

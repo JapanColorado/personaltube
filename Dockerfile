@@ -1,5 +1,5 @@
 # The server copy of PersonalTube (https://yt.rdwhite.fyi), run by compose.yml on the VPS.
-# Build stage: pixi resolves the locked environment. Final stage: that environment, the code and the library.
+# Build stage: pixi resolves the locked environment. Final stage: that environment and the code.
 FROM ghcr.io/prefix-dev/pixi:0.72.0-bookworm-slim AS build
 WORKDIR /app
 COPY pixi.toml pixi.lock ./
@@ -12,14 +12,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends tzdata ca-certi
 WORKDIR /app
 # The environment has its install path baked in, so it must stay at /app/.pixi/envs/default.
 COPY --from=build /app/.pixi/envs/default /app/.pixi/envs/default
-COPY videos.jsonl mentions.jsonl related.jsonl taxonomy.json embeddings.npy embedding_ids.json ./
-COPY server.py access.py ytkey.py fetch_youtube_meta.py ./
+COPY server.py access.py ytkey.py ./
 COPY static ./static
 ENV PATH=/app/.pixi/envs/default/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PT_DATA=/app/data
-# compose.yml sets the user, mounts ./data (state.db, youtube_meta.jsonl) and passes .env.
+# compose.yml sets the user, mounts ./data (state.db) and passes .env.
 USER 1000:1000
 EXPOSE 8000
 # One worker: the server keeps its caches and background jobs in this one process.

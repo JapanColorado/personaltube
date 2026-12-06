@@ -2,14 +2,7 @@
 *
 !pixi.toml
 !pixi.lock
-!videos.jsonl
-!mentions.jsonl
-!related.jsonl
-!taxonomy.json
-!embeddings.npy
-!embedding_ids.json
 !server.py
 !access.py
 !ytkey.py
-!fetch_youtube_meta.py
 !static

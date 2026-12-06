@@ -3,7 +3,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = encodeURIComponent;
 
-let B = null;                       // boot data: topics, follows, playlists, counts
+let B = null;                       // boot data: settings, follows, playlists, today's tally
 const CARDS = {};                   // vid -> last card object rendered
 
 const svg = d => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -115,14 +115,14 @@ const seenTitle = on => on ? 'Unmark as watched' : 'Mark as watched';
 const seenLabel = on => on ? 'Watched' : 'Mark watched';
 const laterTitle = on => on ? 'Remove from Watch later' : 'Watch later';
 const laterPill = v => `<button class="pill ${v.later ? 'on' : ''}" data-act="later" title="${laterTitle(v.later)}">${I.clock}<span class="lbl">Watch later</span></button>`;
-const followBtn = (channel, on) => `<button class="pill ${on ? '' : 'solid'}" data-follow="${esc(channel)}" data-on="${on ? 1 : 0}">${on ? 'Following' : 'Follow'}</button>`;
+const followBtn = (channel, on, cid) => `<button class="pill ${on ? '' : 'solid'}" data-follow="${esc(channel)}" ${cid ? `data-cid="${esc(cid)}"` : ''} data-on="${on ? 1 : 0}">${on ? 'Following' : 'Follow'}</button>`;
 
 // ---------------------------------------------------------------- pieces
 
 function badges(v) {
   let h = '';
   if (v.reason) {
-    const to = v.reason.playlist ? `#/playlist/${v.reason.playlist}` : v.reason.vid ? `#/v/${v.reason.vid}` : v.reason.area ? `#/a/${v.reason.area}` : v.reason.cat ? `#/c/${v.reason.cat}` : '';
+    const to = v.reason.playlist ? `#/playlist/${v.reason.playlist}` : v.reason.discover ? '#/discover' : '';
     h += `<span class="via ${esc(v.reason.kind)}">${to ? `<a href="${to}">${esc(v.reason.text)}</a>` : esc(v.reason.text)}</span>`;
   }
   if (v.new && !B.settings.calm) h += '<span class="via new">New</span>';
@@ -186,25 +186,22 @@ const grid = items => items.length ? `<div class="grid">${items.map(card).join('
 
 // Filters: a Filters button, a chip per active filter, and a collapsed panel of options.
 // Every option is a link that sets one parameter in the page's own address (clicking the active one clears it),
-// so filters belong to one page, show in its URL and are gone when you leave.
-const filterGroups = () => ({
+// so filters belong to one page, show in its URL and are gone when you leave. A search sorts best match first by
+// default; other lists newest first.
+const filterGroups = (search) => ({
   len: ['Duration', [['short', 'Under 20 minutes'], ['medium', '20–60 minutes'], ['long', 'Over 1 hour']]],
-  type: ['Type', B.types.map(t => [t, t[0].toUpperCase() + t.slice(1)])],
-  area: ['Topic', B.areas.map(a => [a.id, a.name])],
-  sort: ['Sort by', [['', 'Best first'], ['recent', 'Recently recommended'], ['gems', 'Hidden gems'], ['date', 'Upload date'], ['views', 'View count']]],
+  sort: ['Sort by', search ? [['', 'Best match'], ['date', 'Newest'], ['views', 'Most viewed']] : [['', 'Newest'], ['views', 'Most viewed']]],
 });
-const NEEDS_META = { gems: 1, date: 1, views: 1 };
 // the filter parameters of this page that hold a known value; anything else in the address is ignored
 function filterParams(p, keys) {
-  const g = filterGroups();
+  const g = filterGroups(!!p.q);
   return Object.fromEntries(keys.map(k => [k, g[k][1].some(([v]) => v === p[k]) ? p[k] : '']));
 }
 // base: the page's hash path; keep: parameters to carry along (the search query); f: filterParams() of the page
 // with `head` (trusted HTML, usually an <h2>), the bar doubles as the page heading: head on the left, Filters button on the right
 function filterBar(base, keep, f, extra = '', head = '') {
-  const g = filterGroups();
+  const g = filterGroups(!!keep.q);
   const link = (k, v) => href(base, { ...keep, ...f, [k]: f[k] === v ? '' : v });
-  const off = (k, v) => !B.has_meta && (k === 'len' || (k === 'sort' && NEEDS_META[v]));
   const chips = Object.keys(f).filter(k => f[k]).map(k =>
     `<a class="chip on" href="${link(k, f[k])}" title="Remove filter">${esc(g[k][1].find(([v]) => v === f[k])[1])}<span>&times;</span></a>`);
   const btn = `<button class="pill" data-act="filters" aria-expanded="false">${I.tune} Filters</button>`;
@@ -212,16 +209,8 @@ function filterBar(base, keep, f, extra = '', head = '') {
       ${head || btn}${chips.join('')}
       <span class="grow"></span>${extra}${head ? btn : ''}</div>
     <div class="filters" hidden>${Object.keys(f).map(k => `<div><h4>${g[k][0]}</h4>
-      ${g[k][1].map(([v, label]) => off(k, v)
-        ? `<span class="off" title="Needs data from YouTube; see Settings">${esc(label)}</span>`
-        : `<a href="${link(k, v)}" class="${f[k] === v ? 'on' : ''}">${esc(label)}</a>`).join('')}</div>`).join('')}</div>`;
+      ${g[k][1].map(([v, label]) => `<a href="${link(k, v)}" class="${f[k] === v ? 'on' : ''}">${esc(label)}</a>`).join('')}</div>`).join('')}</div>`;
 }
-
-// "More of this" / "less of this" for a topic area or category (Explore page and topic pages). w is the
-// topic's own setting; inh is what a category inherits from its area while it has none of its own.
-const topicCtl = (id, w, inh = 0) => `<span class="tw" data-topic="${id}" data-w="${w}">
-    <button class="${w > 0 ? 'on' : inh > 0 ? 'inh' : ''}" data-act="topic" data-w="1" title="More of this on Home and For You" aria-label="More of this" aria-pressed="${w > 0}">${I.add}</button>
-    <button class="${w < 0 ? 'on' : inh < 0 ? 'inh' : ''}" data-act="topic" data-w="-1" title="Less of this on Home and For You" aria-label="Less of this" aria-pressed="${w < 0}">${I.minus}</button></span>`;
 
 const SIDE_FOLLOWS = 8;             // sidebar shows this many followed channels, new uploads first
 function renderSide() {
@@ -232,19 +221,16 @@ function renderSide() {
     <h4>Playlists</h4>
     ${B.playlists.map(p => `<a class="item" href="#/playlist/${p.id}"><span class="name">${esc(p.name)}</span><span class="n">${p.done}/${p.total}</span></a>`).join('') || '<a class="item muted" href="#/playlists"><span class="name">Make a playlist</span></a>'}`;
 }
-function renderCounter() {
-  $('#counter').innerHTML = `<b>${B.watched.toLocaleString()}</b> of ${B.total.toLocaleString()} videos watched`;
-}
-async function reboot() { B = await api('/boot'); renderSide(); renderCounter(); }
+async function reboot() { B = await api('/boot'); renderSide(); }
 
 // ---------------------------------------------------------------- pages
 
 const main = html => { $('#main').innerHTML = html; };
 
-// Home: what you already chose first (started videos, your queue), then a few suggestions, then a few from
-// outside your usual topics. A short page with an end, not a feed.
+// Home: what you already chose first (started videos, your queue, new uploads), then older videos of the channels
+// you follow, and one or two from channels you might like. A short page with an end, not a feed.
 async function pageMix(p) {
-  const f = filterParams(p, ['len', 'type', 'area']);
+  const f = filterParams(p, ['len']);
   const d = await pg('/mix?' + qs(f));
   const v = d.lead[0];
   let lead = '';
@@ -256,7 +242,6 @@ async function pageMix(p) {
         <div class="eyebrow">Today's pick</div>
         ${vt(v)}
         <div class="sub">${[chanLink(v), factLine(v)].filter(Boolean).join(' &middot; ')}</div>
-        ${v.why ? `<p class="why">${esc(v.why)}</p>` : ''}
         ${badges(v)}
         <div class="actions">
           <button class="pill solid" data-act="watch">${I.play} Watch</button>
@@ -273,46 +258,40 @@ async function pageMix(p) {
       : '<p class="empty">Nothing matches these filters. Try removing one.</p>'));
 }
 
-// One listing page for four addresses: #/browse (everything, or search results), #/channel/<name>,
-// #/a/<area id> and #/c/<category id>. o says which: { channel }, { area } or { cat }.
+// One listing page for two addresses: #/browse (a search of your own videos, or all of them) and #/channel/<name>.
 async function pageBrowse(p, o = {}) {
   const channel = o.channel || '';
-  const area = B.areas.find(a => a.id === o.area || a.categories.some(c => c.id === o.cat));
-  const cat = area && area.categories.find(c => c.id === o.cat);
-  if ((o.area || o.cat) && !area) return notFound();
-  const q = channel || area ? '' : (p.q || '').trim();
+  const q = channel ? '' : (p.q || '').trim();
   const page = +p.page || 1;
-  const f = filterParams(p, ['len', 'type', 'sort']);
-  const base = channel ? `#/channel/${enc(channel)}` : cat ? `#/c/${cat.id}` : area ? `#/a/${area.id}` : '#/browse';
-  const d = await pg('/videos?' + qs({ ...f, q, channel, area: cat ? '' : o.area, cat: o.cat, page }));
+  const f = filterParams({ ...p, q }, ['len', 'sort']);
+  const base = channel ? `#/channel/${enc(channel)}` : '#/browse';
+  const d = await pg('/videos?' + qs({ ...f, q, channel, page }));
   let h = '', head, after = '';
   if (d.channel) {
+    const c = d.channel;
     pageTitle = channel;
     head = `<div class="avatar big">${initial(channel)}</div><h2>${esc(channel)}</h2>
-      ${followBtn(channel, d.channel.followed)}${d.channel.followed ? quietBtn(channel, d.channel.quiet, true) : ''}
-      <a class="pill" href="https://www.youtube.com/results?search_query=${enc(channel)}" target="_blank" rel="noopener">${I.out} Find on YouTube</a>`;
-  } else if (area) {
-    h += `<div class="pagehead"><div class="crumb"><a href="#/explore">Explore</a>${cat ? ` &rsaquo; <a href="#/a/${area.id}">${esc(area.name)}</a>` : ''}</div></div>`;
-    pageTitle = cat ? cat.name : area.name;
-    head = `<h2>${esc(cat ? cat.name : area.name)}</h2>${cat ? topicCtl(cat.id, cat.w, area.w) : topicCtl(area.id, area.w)}`;
-    if (!cat) after = `<div class="catwrap">${area.categories.map(c => `<a class="chip" href="#/c/${c.id}">${esc(c.name)}</a>`).join('')}</div>`;
+      ${followBtn(channel, c.followed, c.cid)}${c.followed ? quietBtn(channel, c.quiet, true) : ''}
+      <a class="pill" href="${c.cid ? `https://www.youtube.com/channel/${esc(c.cid)}` : `https://www.youtube.com/results?search_query=${enc(channel)}`}" target="_blank" rel="noopener">${I.out} On YouTube</a>`;
+    if (c.why) after = `<p class="why">Suggested: ${esc(c.why)}.</p>`;
   } else {
-    pageTitle = q || 'All videos';
-    head = `<h2>${q ? `Results for &ldquo;${esc(d.corrected || q)}&rdquo;` : 'All videos'}</h2>`;
+    pageTitle = q || 'Your videos';
+    head = `<h2>${q ? `Results for &ldquo;${esc(d.corrected || q)}&rdquo;` : 'Your videos'}</h2>`;
   }
   const to = n => href(base, { q, ...f, page: n });
   const pager = d.pages > 1 ? `<div class="pager">${page > 1 ? `<a class="pill" href="${to(page - 1)}">Previous</a>` : ''}
       <span>Page ${d.page} of ${d.pages}</span>${page < d.pages ? `<a class="pill" href="${to(page + 1)}">Next</a>` : ''}</div>` : '';
   h += filterBar(base, { q }, f, `<span class="muted">${d.total.toLocaleString()} video${d.total === 1 ? '' : 's'}</span>`, head) + after
     + (d.corrected ? `<p class="note">Nothing matches &ldquo;${esc(q)}&rdquo;, so these are the results for &ldquo;${esc(d.corrected)}&rdquo;.</p>` : '')
-    + (f.sort === 'gems' ? '<p class="note">Hidden gems: recommended by several people, yet little watched on YouTube.</p>' : '')
-    + (q && !d.items.length ? '<p class="empty">Nothing in the library or among your own videos matches that.</p>' : grid(d.items)) + pager;
+    + (q && !d.items.length ? '<p class="empty">Nothing among your own videos matches that.</p>'
+      : channel && !d.items.length ? `<p class="empty">No videos of this channel here yet.${d.channel.followed ? ' Its uploads arrive with the next check (Following &rarr; Check for new uploads).' : ''}</p>`
+      : grid(d.items)) + pager;
   const yts = q && page === 1 && B.has_key;   // general YouTube results under the first page of a search
   if (yts) h += '<section id="ytres" class="ytres"><h3>From YouTube</h3><p class="empty">Searching YouTube…</p></section>';
   main(h);
   if (yts) ytResults(q, f.len);
 }
-// Fills the "From YouTube" section after the library results are on screen; does nothing if the page changed meanwhile.
+// Fills the "From YouTube" section after your own results are on screen; does nothing if the page changed meanwhile.
 async function ytResults(q, len) {
   const at = location.hash;
   let h;
@@ -338,11 +317,10 @@ async function pageVideo(vid, autoplay, pl) {
     <div id="player" class="player"><a class="poster" href="${vhref(v, true)}" data-act="play" aria-label="Play video">
       ${timg(v, 'hqdefault', false)}<span class="play">${I.play}</span>${v.dur ? `<span class="dur">${fmtDur(v.dur)}</span>` : ''}</a></div>
     <h1 data-tt title="${esc(tip(v))}">${esc(ttl(v))}</h1>
-    ${v.gone ? '<p class="note err" style="margin:0 0 12px">YouTube says this video has been deleted or made private.</p>' : ''}
     <div class="owner">
       <div class="who"><div class="avatar">${initial(v.channel)}</div>
         <a href="#/channel/${enc(v.channel)}"><b>${esc(v.channel)}</b></a>
-        ${followBtn(v.channel, v.followed)}</div>
+        ${followBtn(v.channel, v.followed, v.cid)}</div>
       <div class="actions">
         <span class="rate"><button class="pill ${v.rating > 0 ? 'on' : ''}" data-act="like" title="I like this: recommend more like it">${I.like} Like</button><button
           class="pill ${v.rating < 0 ? 'on' : ''}" data-act="dislike" title="Not for me: recommend fewer like it" aria-label="Dislike">${I.dislike}</button></span>
@@ -354,33 +332,17 @@ async function pageVideo(vid, autoplay, pl) {
         <a class="pill" href="${esc(v.url)}" target="_blank" rel="noopener">${I.out} YouTube</a>
       </div>
     </div>`;
-  if (v.hn) {
-    h += `<div class="desc">
-        <div class="top-line">${factLine(v)}</div>
-        <div class="top-line muted">${esc(v.type)} &middot; ${esc(v.level)}</div>
-        <p>${esc(v.summary)}</p>
-        <div class="tags">${v.categories.map(c => `<a class="tag" href="#/c/${c.id}">${esc(c.name)}</a>`).join('')}
-          ${v.tags.map(t => `<span class="tag">${esc(t)}</span>`).join('')}</div>
-      </div>
-      <details class="comments"><summary>What people said about it <span class="muted">${v.mentions.length}</span></summary>
-      <p class="why">${esc(v.why)}</p>
-      ${v.mentions.map(m => `<div class="cmt"><div class="avatar">${initial(m.author)}</div><div>
-        <div class="meta"><b>${esc(m.author)}</b>${esc(m.month)}</div>
-        <div class="body">${esc(m.text)}</div>
-        <div class="foot"><a href="${esc(m.url)}" target="_blank" rel="noopener">in &ldquo;${esc(m.story)}&rdquo; &nearr;</a></div></div></div>`).join('')}</details>`;
-  } else {
-    h += `<div class="desc">${factLine(v) ? `<div class="top-line">${factLine(v)}</div>` : ''}
-      <p class="why" style="margin:0">This one comes from ${v.upload ? 'a channel you follow' : v.in_playlists.length ? 'one of your playlists' : 'a YouTube search'}.</p>
+  h += `<div class="desc">${factLine(v) ? `<div class="top-line">${factLine(v)}</div>` : ''}
+      ${v.suggested ? `<p class="why" style="margin:0">From a channel you might like: ${esc(v.suggested)}.</p>` : ''}
       ${v.desc ? `<div class="ytdesc ${descLong(v.desc) ? 'clamp' : ''}">${descHtml(v.desc)}</div>
         ${descLong(v.desc) ? '<button class="link" data-act="moredesc">Show more</button>' : ''}` : ''}</div>`;
-  }
   h += '</div>';
-  if (v.hn && v.related.length) h += `<div class="secondary"><h3>Related</h3>${v.related.map(compact).join('')}</div>`;
+  if (v.related.length) h += `<div class="secondary"><h3>More from ${esc(v.channel)}</h3>${v.related.map(compact).join('')}</div>`;
   main(h + '</div>');
   if (autoplay) startPlayer(v.vid);
 }
 
-// YouTube's description of a video from outside the library: links open in a new tab, and times ("12:34")
+// YouTube's description of a video: links open in a new tab, and times ("12:34")
 // become buttons that jump the player there.
 const descLong = t => t.length > 400 || t.split('\n').length > 6;
 function descHtml(text) {
@@ -393,7 +355,7 @@ function descHtml(text) {
       `${pre}<button class="ts" data-act="seek" data-t="${t.split(':').reduce((a, x) => a * 60 + +x, 0)}">${t}</button>`);
 }
 
-// ---- embedded player. It is built to end: it asks once per sitting what you came for, hides the related
+// ---- embedded player. It is built to end: it asks once per sitting what you came for, hides the channel's other
 // videos while one plays, and when the video ends it takes YouTube's end screen away and shows a stop point
 // (rate it, done for now) instead of more videos. It also reports progress to the server every 15 seconds:
 // the position (to resume, and for "Continue watching") and the seconds actually played (today's tally, Review).
@@ -459,7 +421,7 @@ function stopScreen(vid, today) {
       <button class="pill ${v.rating < 0 ? 'on' : ''}" data-act="dislike">${I.dislike} Not really</button></div>
     ${v.next_in && !one ? `<p>Next in ${esc(v.next_in.playlist)}: <a href="${vhref({ vid: v.next_in.vid, pl: v.next_in.pid })}">${esc(v.next_in.title)}</a></p>` : ''}
     <div class="actions"><a class="pill solid" href="#/done">Done for now</a><a class="pill" href="#/">Back to home</a>
-      ${!one && $('.watch .secondary') ? '<button class="pill" data-act="showrel">Show related</button>' : ''}
+      ${!one && $('.watch .secondary') ? `<button class="pill" data-act="showrel">More from ${esc(v.channel)}</button>` : ''}
       <button class="pill" data-act="play">${I.refresh} Replay</button></div></div>`;
 }
 
@@ -983,11 +945,6 @@ const quietBtn = (name, q, pill) => pill
   ? `<button class="pill" data-act="quiet" data-ch="${esc(name)}" data-q="${q ? 1 : 0}" title="${quietTitle(q)}">${I.home} ${q ? 'Off Home' : 'On Home'}</button>`
   : `<button class="quiet ${q ? 'off' : ''}" data-act="quiet" data-ch="${esc(name)}" data-q="${q ? 1 : 0}" title="${quietTitle(q)}" aria-label="${quietTitle(q)}">${I.home}</button>`;
 
-function channelRow(c, right) {
-  return `<div class="r"><div class="avatar">${initial(c.name)}</div>
-    <div class="name"><a href="#/channel/${enc(c.name)}"><b>${esc(c.name)}</b></a><div class="sub">${c.sub}</div></div>${right}</div>`;
-}
-
 let chanFilter = '';                // survives the re-render after an unfollow
 function applyChanFilter() {
   const q = chanFilter.trim().toLowerCase();
@@ -1007,28 +964,27 @@ async function pageFollowing(tab) {
       <span class="grow"></span>${chans ? '' : `<button class="pill" data-act="refresh">${I.refresh} Check for new uploads</button>`}</div>`;
   if (chans) {
     h += `<div class="forms">
-      <form id="chanfind"><input class="field" type="text" name="q" placeholder="Find a channel in the library" aria-label="Find a channel"><button class="pill">Find</button></form>
-      ${B.has_key ? '<form id="chanurl"><input class="field" type="text" name="url" placeholder="Or any @handle / channel URL" aria-label="Channel URL or handle"><button class="pill">Follow</button></form>' : ''}
-    </div><div id="chanresults"></div>`;
+      ${B.has_key ? '<form id="chanurl"><input class="field" type="text" name="url" placeholder="@handle or channel URL" aria-label="Channel URL or handle"><button class="pill">Follow</button></form>' : ''}
+      <a class="pill" href="#/discover">Channels you might like</a>
+    </div>`;
     if (total) {
       const list = [...d.channels].sort((x, y) => y.new - x.new);   // stable: alphabetical within equal counts
       h += `<h3 class="sechead">Your channels</h3>
         ${total > 12 ? `<input class="field" id="chanfilter" type="search" placeholder="Filter your ${total} channels" aria-label="Filter your channels" value="${esc(chanFilter)}">` : ''}
         <div class="chlist" id="chanlist">${list.map(c => `<div class="ch" data-name="${esc(c.name.toLowerCase())}">
           <a class="name" href="#/channel/${enc(c.name)}"><b>${esc(c.name)}</b>
-            <span class="sub">${c.hn ? `${c.hn} in the library, ${c.unwatched} unwatched` : (c.checked ? 'Uploads only' : 'Not checked yet')}</span></a>
+            <span class="sub">${c.videos ? `${c.videos} video${c.videos === 1 ? '' : 's'}, ${c.unwatched} unwatched` : (c.checked ? 'No videos found yet' : 'Not checked yet')}</span></a>
           ${c.new && !B.settings.calm ? `<span class="new">${c.new} new</span>` : ''}
           ${quietBtn(c.name, c.quiet)}
           <button class="unf" data-follow="${esc(c.name)}" data-on="1" title="Unfollow ${esc(c.name)}" aria-label="Unfollow ${esc(c.name)}">${I.close}</button></div>`).join('')}</div>
         <p class="empty" id="channone" hidden>No followed channel matches that.</p>`;
     } else {
-      h += '<p class="empty">You are not following anyone yet. Find a channel above, use the Follow button on any video, or bring your YouTube subscriptions in from <a class="link" href="#/setup">Settings</a>.</p>';
+      h += `<p class="empty">You are not following anyone yet. ${B.has_key ? 'Follow one by its @handle above, use' : 'Use'} the Follow button on any video, or bring your YouTube subscriptions in from <a class="link" href="#/setup">Settings</a>.</p>`;
     }
   } else {
-    if (d.uploads.length) h += '<h3 class="sechead">Uploads</h3>' + grid(d.uploads);
-    if (d.picks.length) h += '<h3 class="sechead">From the library</h3>' + grid(d.picks);
-    if (!d.uploads.length && !d.picks.length) h += total
-      ? '<p class="empty">Nothing unwatched from the channels you follow right now.</p>'
+    if (d.uploads.length) h += grid(d.uploads);
+    else h += total
+      ? '<p class="empty">Nothing new and unwatched from the channels you follow right now.</p>'
       : '<p class="empty">You are not following anyone yet. Add channels on the <a class="link" href="#/following/channels">Channels</a> tab, use the Follow button on any video, or bring your YouTube subscriptions in from <a class="link" href="#/setup">Settings</a>.</p>';
   }
   main(h);
@@ -1126,30 +1082,26 @@ async function pageLibrary(tab) {
   main(h);
 }
 
-async function pageForYou(p) {
-  const f = filterParams(p, ['len', 'type', 'area']);
-  const d = await pg('/foryou?' + qs(f));
-  let h = filterBar('#/foryou', {}, f, d.items.length ? `<span class="muted">from ${d.likes} like${d.likes === 1 ? '' : 's'}${d.topics ? ', your topics' : ''} and your history</span>` : '', '<h2>For You</h2>');
-  if (d.items.length) h += grid(d.items);
-  else if (!d.likes && !d.watched && !d.topics) h += `<p class="empty">Nothing to go on yet. Like a few videos (the thumbs-up on a video's page, or the three-dot menu on any card), mark the topics you want more of on <a class="link" href="#/explore">Explore</a>, or bring your YouTube history in from <a class="link" href="#/setup">Settings</a>.</p>`;
-  else h += '<p class="empty">No close matches. Like a few more videos, ask for more of a topic on <a class="link" href="#/explore">Explore</a>, or remove a filter.</p>';
+// Discover: channels you do not follow but might like (featured by the channels you follow, or ones you keep
+// saving and watching videos of), each with why and a few of its videos: follow it, or say "not interested".
+async function pageDiscover() {
+  const d = await pg('/discover');
+  let h = `<div class="pagehead headrow"><h2>Discover</h2><span style="flex:1"></span>
+    <button class="pill" data-act="sugrefresh" title="Look again at the channels that the ones you follow feature, and fetch the suggested channels' latest videos">${I.refresh} Look again</button></div>`;
+  if (d.channels.length) {
+    h += d.channels.map(c => `<section class="sugg" data-cid="${esc(c.cid)}">
+      <div class="r"><div class="avatar">${initial(c.name)}</div>
+        <div class="name"><a href="#/channel/${enc(c.name)}"><b>${esc(c.name)}</b></a><div class="sub">${esc(c.why)}</div></div>
+        ${followBtn(c.name, false, c.cid)}
+        <button class="pill" data-act="sugno" data-cid="${esc(c.cid)}" data-name="${esc(c.name)}">Not interested</button></div>
+      ${c.items.length ? `<div class="grid">${c.items.map(card).join('')}</div>` : ''}</section>`).join('');
+  } else {
+    h += `<p class="empty">${d.checked ? 'No suggestions right now.' : 'Nothing looked at yet: suggestions are gathered in the background, or now with Look again.'}
+      Channels you keep saving or watching videos of show up here${B.has_key ? ', and so do the channels that the ones you follow feature on their pages' : '; with a YouTube API key (see <a class="link" href="#/setup">Settings</a>), so do the channels that the ones you follow feature on their pages'}.</p>`;
+  }
+  if (d.dismissed.length) h += `<details class="howto dismissed"><summary>Not interested</summary><div class="rows">${d.dismissed.map(c => `<div class="r plain">
+      <div class="name"><b>${esc(c.name)}</b></div><button class="pill" data-act="sugyes" data-cid="${esc(c.cid)}" data-name="${esc(c.name)}">Bring back</button></div>`).join('')}</div></details>`;
   main(h);
-}
-
-// every topic area with its categories, plus quick ways into the whole collection
-function pageExplore() {
-  main(`<div class="explore">
-    <div class="pagehead"><h2>Explore</h2></div>
-    <div class="quick">
-      <a class="pill" href="#/browse">All videos</a>
-      <a class="pill" href="#/browse?sort=recent">Recently recommended</a>
-      ${B.has_meta ? '<a class="pill" href="#/browse?len=long">Longs</a><a class="pill" href="#/browse?sort=gems">Hidden gems</a>' : ''}
-    </div>
-    <div class="areas">${B.areas.map(a => `<section class="areacard">
-      <div class="areaname"><a href="#/a/${a.id}">${esc(a.name)}</a><span class="count">${a.count}</span>${topicCtl(a.id, a.w)}</div>
-      <div class="cats">${a.categories.map(c => `<div><a href="#/c/${c.id}">${esc(c.name)}</a><span class="count">${c.count}</span>${topicCtl(c.id, c.w, a.w)}</div>`).join('')}</div>
-    </section>`).join('')}</div>
-  </div>`);
 }
 
 // Settings of the phone's own player, kept on the phone (they would make no sense on the desktop).
@@ -1175,7 +1127,7 @@ function pageSetup() {
     <div class="about">
     ${sw('ask_intent', 'Ask what I am here for', 'Before the first video of a sitting, one tap: learn something, unwind, or just this video. The answer is shown back when a video ends, counted on the Review page, and "just this video" checks with you before playing a second one.')}
     ${sw('calm', 'Calm presentation', 'No view counts, and no "new" dots or badges asking for attention. Uploads from followed channels still arrive in your queue.')}
-    ${sw('hide_watched', 'Hide played videos', 'Watched videos disappear from the home page, Explore, search, channel pages and related videos instead of showing dimmed. The Library and playlists still list them.')}
+    ${sw('hide_watched', 'Hide played videos', 'Watched videos disappear from the home page, Discover, search and channel pages instead of showing dimmed. The Library and playlists still list them.')}
     ${sw('dearrow', 'Video frames and plain titles (DeArrow)', 'Show a frame from the video instead of the uploader\'s thumbnail, and the community-written title from <a href="https://dearrow.ajay.app" target="_blank" rel="noopener">DeArrow</a> where one exists. Hover a title to see the original. Video ids are looked up on DeArrow\'s servers (by hash prefix).')}
     ${NATIVE ? '' : sw('captions', 'Captions', 'Show captions in the player, where the video has them. The CC button and the c key in the player change this too.')}
     ${sw('sponsorblock', 'Skip sponsor segments (SponsorBlock)', 'Sponsor reads, intros, reminders to subscribe and the like, as marked by viewers on <a href="https://sponsor.ajay.app" target="_blank" rel="noopener">SponsorBlock</a>. Each kind is skipped (with an undo), offered with a Skip button, or left alone, as set below. Video ids are looked up by hash prefix; nothing is sent back.')}
@@ -1210,8 +1162,8 @@ function pageSetup() {
 
     <h3 class="sechead">YouTube API key</h3>
     <p class="fine">${B.has_key
-      ? `Connected.${B.has_meta < B.total * .99 ? ` ${n(B.has_meta)} of ${n(B.total)} library videos have lengths; <code>docker compose exec web python fetch_youtube_meta.py</code> on the server fetches the rest.` : ''}`
-      : 'Not set. A free key adds video lengths (also of new uploads from channels you follow), playlists and channels by link, and YouTube results under searches. Everything else works without one.'}</p>
+      ? 'Connected.'
+      : 'Not set. A free key adds video lengths, the older videos of the channels you follow, suggestions from the channels they feature, playlists and channels by link, and YouTube results under searches. New uploads, your playlists and the rest work without one.'}</p>
     <details class="howto"><summary>How to get a key</summary>
     <ol class="steps">
       <li>Open <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">console.cloud.google.com</a> and sign in.</li>
@@ -1219,14 +1171,13 @@ function pageSetup() {
       <li><b>APIs &amp; Services &rarr; Library</b>, search <b>YouTube Data API v3</b>, click <b>Enable</b>.</li>
       <li><b>APIs &amp; Services &rarr; Credentials &rarr; Create credentials &rarr; API key</b>. Copy the key.</li>
       <li>Click the new key &rarr; <b>API restrictions &rarr; Restrict key &rarr; YouTube Data API v3</b> &rarr; Save.</li>
-      <li>Put it in the server's <code>~/personaltube/.env</code> as <code>YOUTUBE_API_KEY=…</code>, then in <code>~/personaltube</code> there:
-        <pre>docker compose up -d                                  # restart with the key
-docker compose exec web python fetch_youtube_meta.py  # once: durations for every video, ~130 quota units</pre></li>
+      <li>Put it in the server's <code>~/personaltube/.env</code> as <code>YOUTUBE_API_KEY=…</code>, then restart it with <code>docker compose up -d</code> in <code>~/personaltube</code> there.</li>
       <li>For the local copy on the laptop (<code>pixi run start</code>), keep it in the login keyring instead:
         <pre>secret-tool store --label="PersonalTube YouTube API key" service personaltube name YOUTUBE_API_KEY</pre></li>
     </ol>
-    <p class="fine">Free quota is 10,000 units a day. Checking uploads costs about 2 units per followed channel, twice a day at most.
-      Re-run the fetch with <code>--refresh</code> every few months to keep durations and deletions current.</p></details>
+    <p class="fine">Free quota is 10,000 units a day. Checking uploads costs about 1 unit per 50 new videos, twice a day at most;
+      listing a followed channel's older videos about 20 units, once a month; suggestions about 1 unit per followed channel, once a week;
+      a search 100 units.</p></details>
 
     <h3 class="sechead">Keyboard</h3>
     <p class="fine">Press <code>?</code> anywhere for the list of shortcuts.</p></div>`);
@@ -1251,7 +1202,7 @@ async function pageReview() {
     <div class="days">${d.days.map(x => `<div class="rrow"><span>${new Date(x.day + 'T12:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' })}</span>
       <span class="progress"><i style="width:${100 * x.secs / max}%"></i></span><span class="muted">${x.secs ? fmtMin(x.secs) : '&ndash;'}</span></div>`).join('')}</div>
     ${came ? `<p class="came">You came ${came}.</p>` : ''}
-    <div class="where">${list('Where the time went', d.areas)}${list('Channels', d.channels)}</div>
+    <div class="where">${list('Where the time went', d.channels)}</div>
     </div>
     ${d.finished.length ? '<h3 class="sechead">Finished this week</h3>' + grid(d.finished) : ''}`);
 }
@@ -1272,7 +1223,7 @@ const routeName = () => location.hash.replace(/^#\/?/, '').split(/[/?]/)[0];
 
 // The tab title: a page sets pageTitle for a name of its own (a video, a channel, a playlist); the rest are fixed.
 let pageTitle = '';
-const TITLES = { foryou: 'For You', explore: 'Explore', categories: 'Explore', following: 'Following', playlists: 'Playlists', review: 'Review', setup: 'Settings', done: 'Done for now' };
+const TITLES = { discover: 'Discover', following: 'Following', playlists: 'Playlists', review: 'Review', setup: 'Settings', done: 'Done for now' };
 
 async function route() {
   const my = ++routeSeq;
@@ -1285,7 +1236,7 @@ async function route() {
   const [path, qs = ''] = location.hash.replace(/^#\/?/, '').split('?');
   const p = Object.fromEntries(new URLSearchParams(qs));
   const [name, ...rest] = path.split('/');
-  const tab = { '': 'mix', foryou: 'foryou', explore: 'explore', categories: 'explore', browse: 'explore', a: 'explore', c: 'explore', channel: 'following', following: 'following', playlists: 'playlists', playlist: 'playlists', library: 'library', history: 'library', liked: 'library', review: 'review', setup: 'setup' }[name];
+  const tab = { '': 'mix', discover: 'discover', channel: 'following', following: 'following', playlists: 'playlists', playlist: 'playlists', library: 'library', history: 'library', liked: 'library', review: 'review', setup: 'setup' }[name];
   document.querySelectorAll('#side .nav a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
   $('#search input').value = name === 'browse' ? (p.q || '') : '';
   try {
@@ -1293,8 +1244,6 @@ async function route() {
     if (name === '') await pageMix(p);
     else if (name === 'browse') await pageBrowse(p);
     else if (name === 'channel') await pageBrowse(p, { channel: arg });
-    else if (name === 'a') await pageBrowse(p, { area: arg });
-    else if (name === 'c') await pageBrowse(p, { cat: arg });
     else if (name === 'v') await pageVideo(arg, !!p.play, p.pl);
     else if (name === 'following') await pageFollowing(arg);
     else if (name === 'playlists') await pagePlaylists();
@@ -1302,10 +1251,9 @@ async function route() {
     else if (name === 'library') await pageLibrary(arg);
     else if (name === 'history') await pageLibrary('');      // older addresses
     else if (name === 'liked') await pageLibrary('liked');
-    else if (name === 'foryou') await pageForYou(p);
+    else if (['discover', 'foryou', 'explore', 'categories'].includes(name)) await pageDiscover();   // (and older addresses)
     else if (name === 'review') await pageReview();
     else if (name === 'done') await pageDone();
-    else if (name === 'explore' || name === 'categories') pageExplore();
     else if (name === 'setup') pageSetup();
     else notFound();
   } catch (e) {
@@ -1383,13 +1331,13 @@ function markRated(vid, r) {
 // pages where the "hide played videos" setting removes a video as soon as it is marked watched
 const hidesWatched = () => B.settings.hide_watched && !/^#\/(v|playlist|library|history|liked|review|setup)/.test(location.hash);
 async function setWatched(vid, on) {
-  const r = await api('/watched/' + vid, { watched: on });
+  await api('/watched/' + vid, { watched: on });
   if (on && hidesWatched()) {
     toast('Marked watched and hidden.', async () => { await api('/watched/' + vid, { watched: false }); await refresh(); });
     return refresh();
   }
   markSeen(vid, on);
-  await reboot().catch(() => { B.watched = r.watched; renderCounter(); });
+  await reboot().catch(() => { /* the sidebar's counts catch up on the next page */ });
 }
 
 // ---- popup: the per-video menu and the "save to playlist" picker share one floating panel
@@ -1447,18 +1395,13 @@ document.addEventListener('click', async e => {
   try {
     if (t.dataset.follow !== undefined) {
       const on = t.dataset.on !== '1';
-      await api('/follow', { channel: t.dataset.follow, follow: on });
-      toast(on ? `Following ${t.dataset.follow}` : `Unfollowed ${t.dataset.follow}`);
-      const found = t.closest('#chanresults');
-      if (!found && !location.hash.startsWith('#/v/')) return await refresh();
+      await api('/follow', { channel: t.dataset.follow, cid: t.dataset.cid, follow: on });
+      toast(on ? `Following ${t.dataset.follow}` + (B.has_key ? '. Its older videos arrive in a while.' : '') : `Unfollowed ${t.dataset.follow}`);
+      if (!location.hash.startsWith('#/v/')) return await refresh();
       t.dataset.on = on ? 1 : 0;           // keep the player running: update in place
       t.textContent = on ? 'Following' : 'Follow';
       t.classList.toggle('solid', !on);
-      if (!found) return await reboot();
-      const keep = found.innerHTML;        // a channel search: the list below is redrawn, the results stay
-      await refresh();
-      if ($('#chanresults')) $('#chanresults').innerHTML = keep;
-      return;
+      return await reboot();
     }
     if (t.dataset.addto !== undefined) {
       const on = !t.classList.contains('in'), pid = +t.dataset.addto, pv = pop.dataset.pv, at = popAnchor, ph = popHost;
@@ -1495,12 +1438,17 @@ document.addEventListener('click', async e => {
           await refresh();
         });
       }
-      case 'topic': {
-        const box = t.closest('.tw'), id = box.dataset.topic, w = +box.dataset.w === +t.dataset.w ? 0 : +t.dataset.w;
-        await api('/topic', { id, w });
-        for (const a of B.areas) for (const x of [a, ...a.categories]) if (x.id === id) x.w = w;
-        toast(w > 0 ? 'More of this on Home and For You.' : w < 0 ? 'Less of this on Home and For You.' : 'Back to normal.');
+      case 'sugno': case 'sugyes': {
+        const no = t.dataset.act === 'sugno', cid = t.dataset.cid, name = t.dataset.name;
+        await api('/suggest/dismiss', { cid, name, dismissed: no });
+        if (no) toast(`No more suggestions of ${name}.`, async () => { await api('/suggest/dismiss', { cid, name, dismissed: false }); await route(); });
         return route();
+      }
+      case 'sugrefresh': {
+        t.disabled = true; t.textContent = 'Looking…';
+        const r = await api('/suggest/refresh', {});
+        toast(`${r.channels} channel${r.channels === 1 ? '' : 's'} to suggest` + (r.errors.length ? `; ${r.errors.length} problem(s): ${r.errors[0]}` : ''));
+        return await route();
       }
       case 'quiet': {
         const quiet = t.dataset.q !== '1';
@@ -1569,8 +1517,8 @@ document.addEventListener('click', async e => {
         const r = (CARDS[vid] && CARDS[vid].rating) === want ? 0 : want;
         await api('/rate/' + vid, { rating: r });
         markRated(vid, r);
-        toast(r > 0 ? 'Liked. Recommendations will lean this way.' : r < 0 ? 'Disliked. You will see fewer like it.' : 'Rating removed.');
-        if (/^#\/(library\/liked|liked|foryou)/.test(location.hash) || (r < 0 && routeName() === '')) return route();
+        toast(r > 0 ? 'Liked. Home leans towards its channel.' : r < 0 ? 'Disliked. Its channel comes up less.' : 'Rating removed.');
+        if (/^#\/(library\/liked|liked)/.test(location.hash) || (r < 0 && routeName() === '')) return route();
         return;
       }
       case 'hide':
@@ -1637,7 +1585,7 @@ document.addEventListener('click', async e => {
         else { t.dataset.sure = 1; t.textContent = 'Really delete? Click again'; }
         return;
     }
-  } catch (err) { fail(err); if (['refresh', 'plsync', 'plgo'].includes(t.dataset.act)) route(); }
+  } catch (err) { fail(err); if (['refresh', 'plsync', 'plgo', 'sugrefresh'].includes(t.dataset.act)) route(); }
 });
 
 let chanLists = [];                 // a channel's playlists, offered in #plresults to pick from
@@ -1716,12 +1664,6 @@ document.addEventListener('submit', async e => {
       await reboot(); location.hash = '#/playlist/' + r.id;
     } else if (f.id === 'chanurl') {
       const r = await api('/follow_url', { url: data.url }); toast('Following ' + r.channel); await refresh();
-    } else if (f.id === 'chanfind') {
-      const r = await api('/channels?q=' + enc(data.q));
-      $('#chanresults').innerHTML = r.items.length ? `<div class="rows">${r.items.map(c => channelRow(
-        { name: c.name, sub: `${c.count} video${c.count === 1 ? '' : 's'} in the library` },
-        followBtn(c.name, c.followed))).join('')}</div>`
-        : '<p class="empty">No channel by that name in the library.</p>';
     }
   } catch (err) { fail(err); }
 });
@@ -1742,7 +1684,7 @@ $('#theme').addEventListener('click', () => {
 });
 // ---- keyboard. j / k walk the videos on a page (focus moves to the title, so Enter opens it); the letter keys
 // act on the focused video, or on the video of a video page; "g" then a letter goes to a page. "?" lists them.
-const GO = { h: '#/', y: '#/foryou', e: '#/explore', f: '#/following', p: '#/playlists', l: '#/library', r: '#/review', s: '#/setup' };
+const GO = { h: '#/', f: '#/following', d: '#/discover', p: '#/playlists', l: '#/library', r: '#/review', s: '#/setup' };
 const KEY_ACT = { w: 'later', m: 'seen', l: 'like', p: 'watch' };
 let goAt = 0;
 // While a video plays, its keys are YouTube's: they take over j, k, l and m from the page until it stops.
@@ -1928,7 +1870,7 @@ function takeoutShow(token, d) {
   if (d.history) {
     const x = d.history;
     h += part('history', 'Watch history', [s(x.videos, 'video', 'videos') + (x.first ? `, ${mon(x.first)} to ${mon(x.last)}` : ''),
-      `${n(x.library)} in the library`, x.new ? `${n(x.new)} not marked watched here yet` : 'all marked watched already'], x.new);
+      x.new ? `${n(x.new)} not marked watched here yet` : 'all marked watched already'], x.new);
   }
   if (d.likes) {
     const x = d.likes;
@@ -1937,13 +1879,13 @@ function takeoutShow(token, d) {
   if (d.subs) {
     const fresh = d.subs.filter(c => !c.followed);
     h += part('subs', 'Subscriptions', [s(d.subs.length, 'channel', 'channels'), fresh.length ? `${n(fresh.length)} not followed yet` : 'all followed already'],
-      fresh.length, d.subs.map(c => pick('subs', c.id, !c.followed, c.name, c.followed ? 'following' : c.hn ? `${c.hn} in the library` : '')).join(''));
+      fresh.length, d.subs.map(c => pick('subs', c.id, !c.followed, c.name, c.followed ? 'following' : '')).join(''));
   }
   if (d.playlists) {
     const fresh = d.playlists.filter(p => p.new), videos = fresh.reduce((t, p) => t + p.new, 0);
     const unknown = !B.has_key && fresh.reduce((t, p) => t + p.unknown, 0);
     h += part('playlists', 'Playlists', [s(d.playlists.length, 'playlist', 'playlists'), fresh.length ? `${s(videos, 'video', 'videos')} to add` : 'all here already',
-      unknown && `${n(unknown)} from outside the library show once a YouTube key is set`], fresh.length,
+      unknown && `${n(unknown)} not known here yet show once a YouTube key is set`], fresh.length,
       d.playlists.map(p => pick('playlists', p.i, p.new, p.name, !p.new ? 'here already' : p.existing ? `adds ${p.new} to yours` : s(p.total, 'video', 'videos'))).join(''));
   }
   const box = $('#takeoutres');

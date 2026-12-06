@@ -1,5 +1,5 @@
 #!/bin/bash
-# Pull a consistent copy of the server's state.db (and the YouTube metadata cache) into server-backup/ here.
+# Pull a consistent copy of the server's state.db into server-backup/ here.
 #
 # The server holds the live data and no backup credentials; the laptop's daily restic job runs this first
 # (ExecStartPre in ~/.config/systemd/user/restic-backup@frequent.service.d/), so the copy ends up in the backup.
@@ -36,13 +36,10 @@ dst.close()
 '"
 scp -q -o BatchMode=yes "$HOST:$REMOTE_DIR/data/backup-snapshot.db" "$TMP/state.db"
 "${SSH[@]}" "$HOST" "rm -f $REMOTE_DIR/data/backup-snapshot.db"
-# The metadata cache is only appended to and can be fetched again, but that costs API quota.
-scp -q -o BatchMode=yes "$HOST:$REMOTE_DIR/data/youtube_meta.jsonl" "$TMP/youtube_meta.jsonl" 2>/dev/null || true
 
 CHECK="$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("pragma integrity_check").fetchone()[0])' "$TMP/state.db")"
 [ "$CHECK" = "ok" ] || { echo "personaltube backup: the downloaded database failed its integrity check ($CHECK)" >&2; exit 1; }
 
 mv -f "$TMP/state.db" "$DEST/state.db"
-[ -f "$TMP/youtube_meta.jsonl" ] && mv -f "$TMP/youtube_meta.jsonl" "$DEST/youtube_meta.jsonl"
 date -Is > "$DEST/pulled-at"
 echo "personaltube backup: state.db ($(du -h "$DEST/state.db" | cut -f1)) pulled from $HOST"

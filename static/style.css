@@ -67,8 +67,6 @@ h1, h2, h3, p { margin: 0; }
 .side h4 { margin: 4px 12px 4px; font-size: 16px; font-weight: 500; }
 .side .more h4:not(:first-child) { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line);
                                    margin-left: 0; margin-right: 0; padding-left: 12px; padding-right: 12px; }
-.side .foot { padding: 16px 12px 8px; color: var(--muted); font-size: 12px; line-height: 1.5; }
-.side .foot b { color: var(--text); font-weight: 500; }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--good); flex: none; }
 .scrim { display: none; }
 
@@ -132,28 +130,7 @@ main { margin-left: 240px; padding: 56px 24px 48px; min-height: 100vh; }
           font-weight: 500; font-size: 16px; flex: none; text-transform: uppercase; }
 .avatar.big { width: 72px; height: 72px; font-size: 30px; }
 
-/* ---------------------------------------------------------------- categories */
-.crumb { margin-bottom: 2px; color: var(--muted); font-size: 14px; }
-.crumb a:hover { color: var(--text); text-decoration: underline; }
-.catwrap { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 12px; }
-.explore { max-width: 1400px; }
-.quick { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
-.areas { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
-.areacard { background: var(--bg2); border-radius: 12px; padding: 14px 16px; }
-.areaname { display: flex; align-items: center; font-weight: 600; font-size: 16px; margin-bottom: 6px; }
-.areacard .count { margin-left: auto; padding: 0 8px; color: var(--muted); font-size: 12px; font-weight: 400; }
-.cats > div { display: flex; align-items: center; color: var(--muted); font-size: 14px; }
-.cats a { padding: 4px 0; min-width: 0; }
-.cats a:hover, .areaname a:hover { color: var(--text); text-decoration: underline; }
 /* more of this / less of this: two small buttons, faint until pointed at or set */
-.tw { display: inline-flex; flex: none; gap: 2px; }
-.tw button { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; color: var(--muted); opacity: .4; }
-.tw button svg { width: 16px; height: 16px; }
-.tw button:hover, .tw button:focus-visible { opacity: 1; background: var(--bg3); color: var(--text); }
-.tw button.inh { opacity: .8; color: var(--text); }
-.tw button.on { opacity: 1; background: var(--chip-on); color: var(--chip-on-text); }
-.filterbar .tw button { width: 30px; height: 30px; }
-.filterbar .tw button svg { width: 20px; height: 20px; }
 
 /* ---------------------------------------------------------------- video cards */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 40px 16px; padding-top: 16px; }
@@ -185,7 +162,7 @@ main { margin-left: 240px; padding: 56px 24px 48px; min-height: 100vh; }
        padding: 2px 6px; border-radius: 4px; }
 .via a:hover { color: var(--text); }
 .via.next, .via.new, .via.continue { color: var(--good); font-weight: 500; }
-.via.taste { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.via.suggest { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .kebab { margin: -4px -8px 0 0; }
 
 /* home: a few short sections and an end */
@@ -203,8 +180,8 @@ main { margin-left: 240px; padding: 56px 24px 48px; min-height: 100vh; }
            border-top: 1px solid var(--line); color: var(--muted); }
 .tprog { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: rgba(255,255,255,.35); pointer-events: none; }
 .tprog i { display: block; height: 100%; background: var(--accent); }
-.via.branch { color: var(--accent); }
-.via.own, .via.topic { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.via.suggest a, .via.suggest { color: var(--accent); }
+.via.own { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 
 /* compact rows: related videos, playlist entries */
@@ -315,13 +292,6 @@ body.native-on main { padding-top: 8px; }
 .ytdesc a, .ytdesc .ts { color: var(--good); }
 .ytdesc a:hover, .ytdesc .ts:hover { text-decoration: underline; }
 .desc > .link { margin-top: 6px; font-weight: 500; }
-.desc .tags { display: flex; flex-wrap: wrap; gap: 6px; }
-.tag { font-size: 12px; line-height: 18px; padding: 2px 8px; border-radius: 6px; background: var(--bg3); }
-a.tag { font-weight: 500; }
-a.tag:hover { background: var(--chip-on); color: var(--chip-on-text); }
-.comments { margin-top: 16px; }
-.comments summary { cursor: pointer; font-size: 16px; font-weight: 500; padding: 8px 0; }
-.comments .why { color: var(--muted); margin: 8px 0 20px; line-height: 20px; max-width: 760px; }
 /* while a video plays there is nothing beside it; the stop screen can bring the related list back */
 .watch.playing .secondary { display: none; }
 /* shown inside the player box: the "what are you here for?" question and the stop point after a video */
@@ -351,12 +321,6 @@ a.tag:hover { background: var(--chip-on); color: var(--chip-on-text); }
 .review .came { margin-top: 16px; color: var(--muted); }
 .where { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px 40px; margin-top: 24px; }
 .where h4 { margin: 0 0 6px; font-size: 14px; font-weight: 500; }
-.cmt { display: flex; gap: 16px; margin-bottom: 20px; }
-.cmt .meta { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
-.cmt .meta b { color: var(--text); font-weight: 500; margin-right: 4px; font-size: 13px; }
-.cmt .body { overflow-wrap: anywhere; line-height: 20px; white-space: pre-line; }
-.cmt .foot { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--muted); align-items: center; margin-top: 4px; }
-.cmt .foot a:hover { color: var(--text); }
 
 /* ---------------------------------------------------------------- lists */
 .forms { display: flex; flex-wrap: wrap; gap: 10px 24px; margin-top: 16px; align-items: center; }
@@ -560,3 +524,13 @@ label.pill, label.r { cursor: pointer; }
 .chlist .quiet.off::after { content: ""; position: absolute; width: 22px; height: 2px; background: currentColor; transform: rotate(-45deg); border-radius: 1px; }
 .chlist .unf:hover { background: var(--bg3); color: var(--bad); }
 .chlist .unf svg { width: 18px; height: 18px; }
+
+/* Discover: a suggested channel, why, and a few of its videos */
+.sugg { margin: 8px 0 28px; max-width: 1400px; }
+.sugg > .r { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 6px 0 12px; }
+.sugg > .r .name { flex: 1; min-width: 180px; }
+.sugg > .r .name b { font-weight: 600; font-size: 16px; }
+.sugg > .r .name a:hover b { text-decoration: underline; }
+.sugg > .r .name .sub { font-size: 13px; color: var(--muted); }
+.dismissed { margin-top: 24px; }
+.why { color: var(--muted); }
