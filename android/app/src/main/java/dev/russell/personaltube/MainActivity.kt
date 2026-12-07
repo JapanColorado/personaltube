@@ -188,7 +188,7 @@ class MainActivity : Activity() {
         web = w
         native = np
         playerBox = box
-        w.loadUrl("$origin/")
+        w.loadUrl("$origin${Server.base}/")
     }
 
     /** Back from the offline screen to the page. */
@@ -196,7 +196,7 @@ class MainActivity : Activity() {
         native?.stop()  // a download playing from the offline screen: the page does not know it, so it could not stop it
         offline?.let { content.removeView(it) }
         offline = null
-        web?.loadUrl("$origin/")
+        web?.loadUrl("$origin${Server.base}/")
     }
 
     // ---- offline: the downloads, which play from the file
@@ -387,6 +387,11 @@ class MainActivity : Activity() {
         @JavascriptInterface fun removeDownload(vid: String) = Downloads.remove(vid)
         /** The page lost the server after it loaded: show the downloads instead. */
         @JavascriptInterface fun offline() = showOffline()
+        /** The page's language profile ("" or "/<lang>"), told at every page load: the app opens there next time,
+         *  and the player's reports go there. */
+        @JavascriptInterface fun profile(base: String) {
+            if (base.isEmpty() || Regex("/[a-z]{2,3}(-[A-Za-z]{2,4})?").matches(base)) Server.base = base
+        }
     }
 
     fun askNotifications() {  // for the download progress notification

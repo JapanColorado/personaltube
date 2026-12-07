@@ -59,6 +59,8 @@ h1, h2, h3, p { margin: 0; }
                             border-radius: 10px; text-align: left; }
 .side .nav a:hover, .side .item:hover { background: var(--hover); }
 .side .nav a.on { background: var(--bg2); font-weight: 500; }
+.side .item.on { background: var(--bg2); font-weight: 500; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 16px; }
 .side .item { gap: 10px; height: 36px; }
 .side .item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side .item .n { color: var(--muted); font-size: 12px; font-weight: 400; flex: none; }
@@ -149,7 +151,8 @@ main { margin-left: 240px; padding: 56px 24px 48px; min-height: 100vh; }
 @media (hover: none) { .thumb:hover .tbtn { display: none; } }
 .card, .next, .plrows li, .lead { scroll-margin: 72px 0 16px; }
 .seen .thumb img { opacity: .55; }
-.seen .thumb::after { content: "Watched"; position: absolute; left: 8px; bottom: 8px; background: rgba(0,0,0,.8);
+.seen .thumb::after { content: var(--t-watched, "Watched");   /* --t-watched: the translation, set by app.js */
+                      position: absolute; left: 8px; bottom: 8px; background: rgba(0,0,0,.8);
                       color: #fff; font-size: 12px; font-weight: 500; padding: 1px 6px; border-radius: 4px; pointer-events: none; }
 .seen .thumb .tbtn:not(.later) { color: #3ea6ff; }
 .info { display: flex; gap: 4px; padding-top: 12px; align-items: flex-start; }
@@ -435,6 +438,11 @@ pre { font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; background
 #toast button { margin-left: 16px; font-weight: 500; color: #7cc4ff; }
 #toast button:hover { text-decoration: underline; }
 #popup .mi.in svg { color: var(--good); }
+/* the English of a translated piece, on hover or a long press (enTip in app.js) */
+#entip { position: fixed; z-index: 45; background: #222; color: #fff; padding: 5px 10px; border-radius: 6px;
+         font-size: 13px; line-height: 1.4; max-width: min(360px, calc(100vw - 16px)); pointer-events: none;
+         box-shadow: var(--shadow); }
+#entip[hidden] { display: none; }
 
 /* a thin bar along the top while a page is slow to arrive */
 body.loading::before { content: ""; position: fixed; inset: 0 0 auto 0; height: 2px; z-index: 50; background: var(--accent);

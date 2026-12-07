@@ -18,62 +18,62 @@
 <body>
 <header class="top">
   <div class="left">
-    <button class="icon" id="menu" aria-label="Menu" title="Menu"><svg viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
-    <a class="brand" href="#/" aria-label="PersonalTube home">Personal<b>Tube</b></a>
+    <button class="icon" id="menu" aria-label="Menu" title="Menu" data-t-aria-label data-t-title><svg viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
+    <a class="brand" href="#/" aria-label="PersonalTube home" data-t-aria-label>Personal<b>Tube</b></a>
   </div>
   <form class="search" id="search" role="search">
-    <input name="q" type="search" placeholder="Search your videos" autocomplete="off" aria-label="Search your videos">
-    <button aria-label="Search"><svg viewBox="0 0 24 24"><path d="M20.87 20.17l-5.59-5.59A6.95 6.95 0 0 0 17 10a7 7 0 1 0-7 7c1.75 0 3.35-.64 4.58-1.71l5.59 5.59.7-.71zM10 16a6 6 0 1 1 0-12 6 6 0 0 1 0 12z"/></svg></button>
+    <input name="q" type="search" placeholder="Search your videos" autocomplete="off" aria-label="Search your videos" data-t-placeholder data-t-aria-label>
+    <button aria-label="Search" data-t-aria-label><svg viewBox="0 0 24 24"><path d="M20.87 20.17l-5.59-5.59A6.95 6.95 0 0 0 17 10a7 7 0 1 0-7 7c1.75 0 3.35-.64 4.58-1.71l5.59 5.59.7-.71zM10 16a6 6 0 1 1 0-12 6 6 0 0 1 0 12z"/></svg></button>
   </form>
   <div class="right">
-    <button class="icon" id="theme" aria-label="Toggle light or dark theme" title="Toggle theme"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.39 5.39 0 0 1-4.4 2.26 5.4 5.4 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg></button>
+    <button class="icon" id="theme" aria-label="Toggle light or dark theme" title="Toggle theme" data-t-aria-label data-t-title><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.39 5.39 0 0 1-4.4 2.26 5.4 5.4 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg></button>
   </div>
 </header>
 
-<nav class="side" id="side" aria-label="Main">
+<nav class="side" id="side" aria-label="Main" data-t-aria-label>
   <div class="nav">
-    <a href="#/" data-tab="mix"><svg viewBox="0 0 24 24"><path d="M4 21V10.08l8-6.96 8 6.96V21h-6v-6h-4v6H4z"/></svg><span>Home</span></a>
-    <a href="#/following" data-tab="following"><svg viewBox="0 0 24 24"><path d="M20 8H4V6h16v2zm-2-6H6v2h12V2zm4 10v8c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2v-8c0-1.1.9-2 2-2h16c1.1 0 2 .9 2 2zm-6 4-6-3.27v6.53L16 16z"/></svg><span>Following</span></a>
-    <a href="#/discover" data-tab="discover"><svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm-5.5-2.5 7.51-3.49L17.5 6.5 9.99 9.99 6.5 17.5zm5.5-6.6a1.1 1.1 0 1 1 0 2.2 1.1 1.1 0 0 1 0-2.2z"/></svg><span>Discover</span></a>
-    <a href="#/playlists" data-tab="playlists"><svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm12 0v6l5-3z"/></svg><span>Playlists</span></a>
-    <a href="#/library" data-tab="library"><svg viewBox="0 0 24 24"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg><span>Library</span></a>
-    <a href="#/review" data-tab="review"><svg viewBox="0 0 24 24"><path d="M5 9.2h3V19H5zM10.6 5h2.8v14h-2.8zm5.6 8H19v6h-2.8z"/></svg><span>Review</span></a>
-    <a href="#/setup" data-tab="setup"><svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.62.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg><span>Settings</span></a>
+    <a href="#/" data-tab="mix"><svg viewBox="0 0 24 24"><path d="M4 21V10.08l8-6.96 8 6.96V21h-6v-6h-4v6H4z"/></svg><span data-t>Home</span></a>
+    <a href="#/following" data-tab="following"><svg viewBox="0 0 24 24"><path d="M20 8H4V6h16v2zm-2-6H6v2h12V2zm4 10v8c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2v-8c0-1.1.9-2 2-2h16c1.1 0 2 .9 2 2zm-6 4-6-3.27v6.53L16 16z"/></svg><span data-t>Following</span></a>
+    <a href="#/discover" data-tab="discover"><svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm-5.5-2.5 7.51-3.49L17.5 6.5 9.99 9.99 6.5 17.5zm5.5-6.6a1.1 1.1 0 1 1 0 2.2 1.1 1.1 0 0 1 0-2.2z"/></svg><span data-t>Discover</span></a>
+    <a href="#/playlists" data-tab="playlists"><svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm12 0v6l5-3z"/></svg><span data-t>Playlists</span></a>
+    <a href="#/library" data-tab="library"><svg viewBox="0 0 24 24"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg><span data-t>Library</span></a>
+    <a href="#/review" data-tab="review"><svg viewBox="0 0 24 24"><path d="M5 9.2h3V19H5zM10.6 5h2.8v14h-2.8zm5.6 8H19v6h-2.8z"/></svg><span data-t>Review</span></a>
+    <a href="#/setup" data-tab="setup"><svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.62.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg><span data-t>Settings</span></a>
   </div>
   <div class="more" id="sidemore"></div>
 </nav>
 <div class="scrim" id="scrim"></div>
 
-<main id="main"><p class="empty">Loading…</p></main>
+<main id="main"><p class="empty" data-t>Loading…</p></main>
 
 <div id="popup" hidden></div>
 <dialog id="keys" aria-labelledby="keys-h">
-  <h3 id="keys-h">Keyboard</h3>
+  <h3 id="keys-h" data-t>Keyboard</h3>
   <dl>
-    <dt><kbd>/</kbd></dt><dd>Search</dd>
-    <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>Next and previous video on the page; <kbd>Enter</kbd> opens it</dd>
-    <dt><kbd>w</kbd></dt><dd>Watch later</dd>
-    <dt><kbd>s</kbd></dt><dd>Save to a playlist</dd>
-    <dt><kbd>m</kbd></dt><dd>Mark watched</dd>
-    <dt><kbd>l</kbd></dt><dd>Like</dd>
-    <dt><kbd>p</kbd></dt><dd>Play</dd>
-    <dt><kbd>Space</kbd></dt><dd>Play, on a video's page</dd>
-    <dt><kbd>g</kbd> then</dt><dd><kbd>h</kbd> Home, <kbd>f</kbd> Following, <kbd>d</kbd> Discover,
+    <dt><kbd>/</kbd></dt><dd data-t>Search</dd>
+    <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd data-t>Next and previous video on the page; <kbd>Enter</kbd> opens it</dd>
+    <dt><kbd>w</kbd></dt><dd data-t>Watch later</dd>
+    <dt><kbd>s</kbd></dt><dd data-t>Save to a playlist</dd>
+    <dt><kbd>m</kbd></dt><dd data-t>Mark watched</dd>
+    <dt><kbd>l</kbd></dt><dd data-t>Like</dd>
+    <dt><kbd>p</kbd></dt><dd data-t>Play</dd>
+    <dt><kbd>Space</kbd></dt><dd data-t>Play, on a video's page</dd>
+    <dt data-t><kbd>g</kbd> then</dt><dd data-t><kbd>h</kbd> Home, <kbd>f</kbd> Following, <kbd>d</kbd> Discover,
       <kbd>p</kbd> Playlists, <kbd>l</kbd> Library, <kbd>r</kbd> Review, <kbd>s</kbd> Settings</dd>
   </dl>
-  <h4>While a video plays</h4>
+  <h4 data-t>While a video plays</h4>
   <dl>
-    <dt><kbd>Space</kbd> <kbd>k</kbd></dt><dd>Play or pause</dd>
-    <dt><kbd>j</kbd> <kbd>l</kbd></dt><dd>Back or ahead 10 seconds; <kbd>&larr;</kbd> <kbd>&rarr;</kbd> 5 seconds</dd>
-    <dt><kbd>0</kbd>&ndash;<kbd>9</kbd></dt><dd>Jump to 0&ndash;90% of the way through</dd>
-    <dt><kbd>&uarr;</kbd> <kbd>&darr;</kbd></dt><dd>Louder or quieter; <kbd>m</kbd> mutes</dd>
-    <dt><kbd>&lt;</kbd> <kbd>&gt;</kbd></dt><dd>Slower or faster</dd>
-    <dt><kbd>f</kbd></dt><dd>Fullscreen</dd>
-    <dt><kbd>c</kbd></dt><dd>Captions</dd>
+    <dt><kbd>Space</kbd> <kbd>k</kbd></dt><dd data-t>Play or pause</dd>
+    <dt><kbd>j</kbd> <kbd>l</kbd></dt><dd data-t>Back or ahead 10 seconds; <kbd>&larr;</kbd> <kbd>&rarr;</kbd> 5 seconds</dd>
+    <dt><kbd>0</kbd>&ndash;<kbd>9</kbd></dt><dd data-t>Jump to 0&ndash;90% of the way through</dd>
+    <dt><kbd>&uarr;</kbd> <kbd>&darr;</kbd></dt><dd data-t>Louder or quieter; <kbd>m</kbd> mutes</dd>
+    <dt><kbd>&lt;</kbd> <kbd>&gt;</kbd></dt><dd data-t>Slower or faster</dd>
+    <dt><kbd>f</kbd></dt><dd data-t>Fullscreen</dd>
+    <dt><kbd>c</kbd></dt><dd data-t>Captions</dd>
   </dl>
-  <p class="fine">While it plays, <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd> <kbd>m</kbd> belong to the player; Like and Mark watched stay on their buttons.</p>
-  <p class="fine">A video from YouTube has the keyboard to itself while it plays, so a speed-controller extension's keys work too; <kbd>f</kbd>, <kbd>/</kbd> and <kbd>?</kbd> then need a click outside the video first.</p>
-  <button class="pill" data-act="closekeys">Close</button>
+  <p class="fine" data-t>While it plays, <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd> <kbd>m</kbd> belong to the player; Like and Mark watched stay on their buttons.</p>
+  <p class="fine" data-t>A video from YouTube has the keyboard to itself while it plays, so a speed-controller extension's keys work too; <kbd>f</kbd>, <kbd>/</kbd> and <kbd>?</kbd> then need a click outside the video first.</p>
+  <button class="pill" data-act="closekeys" data-t>Close</button>
 </dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="/static/app.js"></script>

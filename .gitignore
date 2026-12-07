@@ -1,6 +1,8 @@
 .pixi/
 state.db
 state.db-*
+state-*.db
+state-*.db-*
 youtube_meta.jsonl
 .env
 __pycache__/

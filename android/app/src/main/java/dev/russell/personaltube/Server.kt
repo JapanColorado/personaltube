@@ -34,6 +34,11 @@ object Server {
     /** Where the server is: the build's default, or (debug builds) one given at launch with `--es server <url>`. */
     lateinit var origin: String; private set
 
+    /** The language profile the page is in: "" for the default one, else "/<lang>" (the page tells, see
+     *  MainActivity.Bridge.profile). Paths given to [get] and [report] are of that profile; kept across launches. */
+    @Volatile var base: String = ""
+        set(v) { field = v; app.getSharedPreferences("app", Context.MODE_PRIVATE).edit().putString("profile", v).apply() }
+
     fun init(ctx: Context, intent: Intent?) {
         app = ctx.applicationContext
         outbox = File(app.filesDir, "outbox.jsonl")
@@ -42,11 +47,13 @@ object Server {
             prefs.edit().putString("server", it).apply()
         }
         origin = (if (BuildConfig.DEBUG) prefs.getString("server", null) else null) ?: BuildConfig.SERVER
+        base = prefs.getString("profile", null).orEmpty()
     }
 
-    fun get(path: String): String? = call(Request.Builder().url(origin + path).build())?.ifEmpty { null }
+    fun get(path: String): String? = call(Request.Builder().url(origin + base + path).build())?.ifEmpty { null }
 
-    /** A watch report: sent now if the outbox is empty and the server answers, else queued. The server's answer or null. */
+    /** A watch report: sent now if the outbox is empty and the server answers, else queued. The server's answer or null.
+     *  [path] includes its profile's prefix (the profile the video was started in, which the page may have left since). */
     fun report(path: String, body: JSONObject): String? {
         body.put("at", System.currentTimeMillis() / 1000.0)
         synchronized(lock) {

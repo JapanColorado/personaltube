@@ -14,6 +14,7 @@ WORKDIR /app
 COPY --from=build /app/.pixi/envs/default /app/.pixi/envs/default
 COPY server.py access.py ytkey.py ./
 COPY static ./static
+COPY i18n ./i18n
 ENV PATH=/app/.pixi/envs/default/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

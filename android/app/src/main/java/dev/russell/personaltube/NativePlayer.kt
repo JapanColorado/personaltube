@@ -75,6 +75,7 @@ class NativePlayer(private val act: MainActivity) {
     @Volatile var playing = false; private set
 
     var vid: String? = null; private set
+    private var profile = ""  // the language profile (Server.base) the video was started in: its reports go there
     private var gen = 0                // bumped per video, so late answers about an earlier one are dropped
     private var title = ""; private var channel = ""; private var thumb = ""
     private var speed = 1f
@@ -182,6 +183,7 @@ class NativePlayer(private val act: MainActivity) {
     fun play(j: JSONObject) {
         if (vid != null) stop()
         gen++
+        profile = Server.base
         vid = j.getString("vid"); title = j.optString("title"); channel = j.optString("channel"); thumb = j.optString("thumb")
         speed = j.optDouble("speed", prefs.getFloat("speed", 1f).toDouble()).toFloat()
         prefs.edit().putFloat("speed", speed).apply()  // the offline screen has no page to say which speed
@@ -397,7 +399,7 @@ class NativePlayer(private val act: MainActivity) {
         if (marked) return
         marked = true
         val v = vid ?: return
-        io.execute { Server.report("/api/watched/$v", JSONObject().put("watched", true)) }
+        io.execute { Server.report("$profile/api/watched/$v", JSONObject().put("watched", true)) }
     }
 
     private fun report(after: ((String?) -> Unit)? = null) {
@@ -407,7 +409,7 @@ class NativePlayer(private val act: MainActivity) {
         played = 0.0
         lastSent = SystemClock.elapsedRealtime()
         io.execute {
-            val r = Server.report("/api/progress/$v", body)
+            val r = Server.report("$profile/api/progress/$v", body)
             if (r != null) today = r
             if (after != null) main.post { after(r ?: today) }
         }

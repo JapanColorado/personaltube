@@ -4,6 +4,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 bash "$ROOT/scripts/pull_server_backup.sh" "$@"
-cp "$ROOT/server-backup/state.db" "$ROOT/state.db"
-rm -f "$ROOT/state.db-wal" "$ROOT/state.db-shm"
-echo "Local state.db replaced with the server's. Restart a running local copy to be sure it reads it."
+for f in "$ROOT"/server-backup/state.db "$ROOT"/server-backup/state-*.db; do
+    [ -f "$f" ] || continue  # state.db, and state-<lang>.db of each language profile
+    cp "$f" "$ROOT/$(basename "$f")"
+    rm -f "$ROOT/$(basename "$f")-wal" "$ROOT/$(basename "$f")-shm"
+done
+echo "Local databases replaced with the server's. Restart a running local copy to be sure it reads them."

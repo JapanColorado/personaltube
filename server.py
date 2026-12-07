@@ -1,6 +1,7 @@
 """PersonalTube: a personal video front page that works for the viewer.  Run with:  pixi run start
 
 The live copy runs on the VPS behind Cloudflare Access (compose.yml); `pixi run start` runs a local one to work on."""
+import contextvars
 import copy
 import csv
 import difflib
@@ -29,14 +30,14 @@ import access
 import uvicorn
 import ytkey
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 ytkey.load()  # env var, else (on the laptop) the login keyring
 ROOT = Path(__file__).parent
 DATA = Path(os.environ.get("PT_DATA") or ROOT)  # the user's state; /app/data on the server
-DB = DATA / "state.db"
+I18N = ROOT / "i18n"  # <lang>.json: the translation of a language profile's menus (English source -> translation)
 OLD_META = DATA / "youtube_meta.jsonl"  # left by the old video library; read once by migrate_library()
 PORT = int(os.environ.get("PT_PORT") or 8780)  # the local copy (not 8765: AnkiConnect has that one)
 
@@ -49,6 +50,56 @@ if __name__ == "__main__":
     uvicorn.run("server:app", host="127.0.0.1", port=PORT, log_level="warning", reload=True, reload_dirs=[str(ROOT)],
                 reload_excludes=[str(ROOT / d) for d in (".pixi", "android") if (ROOT / d).is_dir()])
     raise SystemExit
+
+# ---------------------------------------------------------------- language profiles
+#
+# The app at / is the default (English) profile; each i18n/<lang>.json adds one at /<lang>/, for watching in that
+# language: its own database (follows, playlists, history, settings: nothing is shared), its menus in that
+# language, and YouTube asked for videos in it. ProfilePrefix (below the API) takes /<lang> off the path and sets
+# PROFILE for the request; db() and everything after it follow PROFILE.
+PROFILE = contextvars.ContextVar("profile", default="")
+_dicts = {}  # lang -> (the file's mtime, its contents)
+
+
+def profiles():
+    """{prefix: {lang, name, english, region}}: "" is the default, English."""
+    out = {"": {"lang": "en", "name": "English", "english": "English", "region": None}}
+    for f in sorted(I18N.glob("*.json")):
+        meta = lang_dict(f.stem).get("_meta") or {}
+        out[f.stem] = {"lang": f.stem, "name": meta.get("name") or f.stem, "english": meta.get("english") or f.stem,
+                       "region": meta.get("region")}
+    return out
+
+
+def lang_dict(lang):
+    """The translations of one language, read again when its file changes (so the local copy needs no restart)."""
+    f = I18N / f"{lang}.json"
+    try:
+        mt = f.stat().st_mtime
+    except OSError:
+        return {}
+    if lang not in _dicts or _dicts[lang][0] != mt:
+        _dicts[lang] = (mt, json.loads(f.read_text("utf-8")))
+    return _dicts[lang][1]
+
+
+def prof_lang():
+    """The language of the request's profile: None for the default (English) one."""
+    return PROFILE.get() or None
+
+
+def tr(s, **kw):
+    """s, an English string the user sees, in the profile's language; {name} placeholders are filled from kw."""
+    lang = prof_lang()
+    if lang:
+        s = lang_dict(lang).get(s, s)
+    return re.sub(r"\{(\w+)\}", lambda m: str(kw[m[1]]) if m[1] in kw else m[0], s) if kw else s
+
+
+def db_file(p=None):
+    p = PROFILE.get() if p is None else p
+    return DATA / ("state.db" if not p else f"state-{p}.db")
+
 
 HOME_CONTINUE, HOME_PLAYLISTS, HOME_UPLOADS = 2, 3, 4  # home page, at most: started videos, then "your queue"
 HOME_CATALOG, HOME_SUGGEST = 5, 2  # then older videos of followed channels, and a few from channels you might like
@@ -66,6 +117,8 @@ SUGGEST_MIN = 2           # the least a suggestion must score: one followed chan
 LEN_BUCKETS = {"short": (0, 20 * 60), "medium": (20 * 60, 60 * 60), "long": (60 * 60, 10 ** 9)}
 # on/off switches kept in kv as "1"/"0", with the value used until the user first touches one
 SETTINGS = {"hide_watched": False, "dearrow": True, "calm": True, "ask_intent": True, "sponsorblock": True, "captions": False}
+# ...but in a language profile: DeArrow's titles are written mostly in English, which is not what one is there for
+PROFILE_SETTINGS = {"dearrow": False}
 DEARROW_TTL = 7 * 86400   # re-ask DeArrow for a video's title/frame after this long
 YT_SEARCH_FRESH = 86400   # a repeated search reuses YouTube's answer for a day (each real search costs 100 quota units)
 YT_SEARCH_KEEP = 30 * 86400  # after this long a search and the results nobody touched are forgotten
@@ -90,18 +143,26 @@ def words(s):
 
 
 # Search matches whole words and word beginnings ("rust" finds Rust and rustc, not "trust"), and ranks by where
-# the words were found: title, then channel. The fields are the two word sets and the title as one normalised
-# string (for the bonus when the query appears in it as a phrase).
+# the words were found: title, then channel. The fields are the two word sets, then title and channel each as one
+# normalised string (for the bonus when the query appears in the title as a phrase, and for CJK words).
 FIELD_WEIGHT = (3.0, 2.0)
 
 
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uff66-\uff9f]")
+
+
 def relevance(toks, fields):
-    """How well a video matches every word of a query; 0 when some word matches nowhere."""
+    """How well a video matches every word of a query; 0 when some word matches nowhere. Japanese, Chinese and
+    Korean are written without spaces between words, so a word in those scripts matches anywhere in the title or
+    channel name (fields[2] and fields[3]: each as one string) rather than at a word's beginning."""
     total = 0.0
     for t in toks:
         best = 0.0
-        for ws, fw in zip(fields, FIELD_WEIGHT):
-            if t in ws:
+        for ws, s, fw in zip(fields, fields[2:], FIELD_WEIGHT):
+            if CJK.search(t):
+                if t in s:
+                    best = max(best, fw if t in ws else fw * 0.8)
+            elif t in ws:
                 best = max(best, fw)
             elif fw * 0.7 > best and len(t) > 1 and any(w.startswith(t) for w in ws):
                 best = fw * 0.7
@@ -179,9 +240,23 @@ def report_time(payload):
     return min(max(at, now - 30 * 86400), now)
 
 
+_ready, _ready_lock = set(), threading.Lock()  # the profiles whose database has been brought up to date
+
+
 @contextmanager
 def db():
-    c = sqlite3.connect(DB, timeout=10)
+    if PROFILE.get() not in _ready:
+        with _ready_lock:
+            if PROFILE.get() not in _ready:
+                DATA.mkdir(parents=True, exist_ok=True)
+                c = sqlite3.connect(db_file(), timeout=10)
+                try:
+                    _init_db(c)
+                    c.commit()
+                finally:
+                    c.close()
+                _ready.add(PROFILE.get())
+    c = sqlite3.connect(db_file(), timeout=10)
     c.row_factory = sqlite3.Row
     try:
         yield c
@@ -238,8 +313,9 @@ def migrate_library(c):
     kv_set(c, "library_gone", 1)
 
 
-DATA.mkdir(parents=True, exist_ok=True)
-with db() as _c:
+def _init_db(_c):
+    """Create or bring up to date the database of the current profile (db() does, on a profile's first use)."""
+    _c.row_factory = sqlite3.Row
     _tables = {r[0] for r in _c.execute("select name from sqlite_master where type='table'")}
     if "extra" in _tables and "videos" not in _tables:  # the user's own videos, from when there was a library too
         _c.execute("alter table extra rename to videos")
@@ -269,7 +345,12 @@ with db() as _c:
         _c.execute(f"drop trigger {_name}")
     for _t in ("sync_ctl", "sync_out", "sync_seen", "sync_in"):
         _c.execute(f"drop table if exists {_t}")
-    migrate_library(_c)
+    if not PROFILE.get():
+        migrate_library(_c)
+
+
+with db():  # the default profile's, at startup
+    pass
 
 
 def new_pid():
@@ -283,13 +364,17 @@ def later_id(c, create=False):
     saved = to_int(kv_get(c, "watch_later"))
     if saved and c.execute("select 1 from playlists where id=?", (saved,)).fetchone():
         return saved
-    r = c.execute("select id from playlists where lower(name)='watch later' order by ts").fetchone()
+    r = c.execute("select id from playlists where lower(name) in ('watch later', lower(?)) order by ts", (tr("Watch later"),)).fetchone()
     pid = r[0] if r else None
     if not pid and create:
-        pid = c.execute("insert into playlists(id, name, ts) values(?, 'Watch later', ?)", (new_pid(), time.time())).lastrowid
+        pid = c.execute("insert into playlists(id, name, ts) values(?, ?, ?)", (new_pid(), tr("Watch later"), time.time())).lastrowid
     if pid:
         kv_set(c, "watch_later", pid)
     return pid
+
+
+def setting_defaults():
+    return {**SETTINGS, **PROFILE_SETTINGS} if prof_lang() else SETTINGS
 
 
 class State:
@@ -299,7 +384,7 @@ class State:
         self.follows = {r[0]: r[1] for r in c.execute("select channel, channel_id from follows")}
         self.videos = {r["vid"]: dict(r) for r in c.execute("select * from videos")}
         self.ratings = {r[0]: r[1] for r in c.execute("select vid, rating from ratings")}  # 1 liked, -1 disliked
-        self.settings = {k: kv_get(c, k, "1" if on else "0") == "1" for k, on in SETTINGS.items()}
+        self.settings = {k: kv_get(c, k, "1" if on else "0") == "1" for k, on in setting_defaults().items()}
         self.progress = {r["vid"]: dict(r) for r in c.execute("select * from progress")}  # started, not finished
         self.hide_watched = self.settings["hide_watched"]
         self.quiet = {r[0] for r in c.execute("select channel from follows where quiet=1")}
@@ -341,9 +426,9 @@ class State:
                            or vid in self.ratings or vid in self.progress))
 
 
-_snap = (None, 0.0, None)  # (state.db's data_version, when, the State read then)
+_snap = {}  # profile -> (its database's data_version, when, the State read then)
 _snap_lock = threading.Lock()
-_snap_watch = None        # a connection that never writes: its data_version moves when any other connection commits
+_snap_watch = {}  # profile -> a connection that never writes: its data_version moves when any other connection commits
 
 
 def snapshot(c):
@@ -351,16 +436,17 @@ def snapshot(c):
     a row, so the last one is kept while nothing has been written to state.db (and for a minute at most: what is
     "new" or fresh also depends on the clock). A connection with changes of its own not yet committed gets a new
     one. Nothing may change a State: requests share it."""
-    global _snap, _snap_watch
     if c.in_transaction:
         return State(c)
+    p = PROFILE.get()
     with _snap_lock:
-        if _snap_watch is None:
-            _snap_watch = sqlite3.connect(DB, check_same_thread=False)
-        ver = _snap_watch.execute("pragma data_version").fetchone()[0]
-        if _snap[0] != ver or time.time() - _snap[1] > 60:
-            _snap = (ver, time.time(), State(c))
-        return copy.copy(_snap[2])
+        if p not in _snap_watch:
+            _snap_watch[p] = sqlite3.connect(db_file(), check_same_thread=False)
+        ver = _snap_watch[p].execute("pragma data_version").fetchone()[0]
+        old = _snap.get(p)
+        if not old or old[0] != ver or time.time() - old[1] > 60:
+            _snap[p] = old = (ver, time.time(), State(c))
+        return copy.copy(old[2])
 
 
 def card(vid, st):
@@ -394,7 +480,7 @@ def passes(vid, st, length=""):
 def yt(path, **params):
     key = os.environ.get("YOUTUBE_API_KEY")
     if not key:
-        raise HTTPException(400, "This needs a YouTube API key: start the app with YOUTUBE_API_KEY set (see Settings).")
+        raise HTTPException(400, tr("This needs a YouTube API key: start the app with YOUTUBE_API_KEY set (see Settings)."))
     params["key"] = key
     url = f"https://www.googleapis.com/youtube/v3/{path}?{urllib.parse.urlencode(params)}"
     try:
@@ -405,9 +491,9 @@ def yt(path, **params):
             msg = json.load(e)["error"]["message"]
         except Exception:
             msg = str(e.reason)
-        raise HTTPException(502, f"YouTube API error {e.code}: {msg}")
+        raise HTTPException(502, tr("YouTube API error {code}: {msg}", code=e.code, msg=msg))
     except OSError:
-        raise HTTPException(502, "Could not reach the YouTube API (network problem?).")
+        raise HTTPException(502, tr("Could not reach the YouTube API (network problem?)."))
 
 
 def has_key():
@@ -667,6 +753,8 @@ def suggestions(st):
         score[x] += min(SAVED_MAX, saved[x] + 0.5 * watched[x])
     total = sum(mine.values())
     langs = {k for k, n in mine.items() if n >= 0.05 * total} if total >= 20 else None
+    if prof_lang():  # a language profile is for that language, whatever else has been watched in it
+        langs = {prof_lang().split("-")[0]}
     out = []
     for x, s in score.items():
         row = st.suggest.get(x) or {}
@@ -684,7 +772,8 @@ def suggestions(st):
 
 
 def names_list(ns):
-    return ns[0] if len(ns) == 1 else f"{ns[0]} and {ns[1]}" if len(ns) == 2 else f"{ns[0]}, {ns[1]} and {len(ns) - 2} more"
+    return (ns[0] if len(ns) == 1 else tr("{a} and {b}", a=ns[0], b=ns[1]) if len(ns) == 2
+            else tr("{a}, {b} and {n} more", a=ns[0], b=ns[1], n=len(ns) - 2))
 
 
 def suggest_why(s, short=False):
@@ -692,14 +781,15 @@ def suggest_why(s, short=False):
     in your playlists or likes". Short: the first reason only."""
     bits = []
     if s["by"]:
-        bits.append("Featured by " + names_list(s["by"]))
+        bits.append(tr("Featured by {names}", names=names_list(s["by"])))
     if s["saved"]:
         n = s["saved"]
-        bits.append(f"{n} of its videos {'is' if n == 1 else 'are'} in your playlists or likes"
-                    if bits or not short else f"You saved {n} of its videos")
+        bits.append(tr("{n} of its videos is in your playlists or likes" if n == 1 else
+                       "{n} of its videos are in your playlists or likes", n=n)
+                    if bits or not short else tr("You saved {n} of its videos", n=n))
     elif s["watched"]:
-        bits.append(f"you watched {s['watched']} of its videos" if bits else f"You watched {s['watched']} of its videos")
-    return bits[0] if short else "; ".join(bits)
+        bits.append(tr("you watched {n} of its videos" if bits else "You watched {n} of its videos", n=s["watched"]))
+    return bits[0] if short or len(bits) == 1 else tr("{a}; {b}", a=bits[0], b=bits[1])
 
 
 _suggest_lock = threading.Lock()
@@ -834,7 +924,7 @@ def maybe_refresh_in_background():
                         traceback.print_exc()
         finally:
             _bg_lock.release()
-    threading.Thread(target=run, daemon=True).start()
+    threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()  # (in this profile)
 
 
 # ---------------------------------------------------------------- the daily mix
@@ -915,7 +1005,7 @@ def build_mix(c, length=""):
             continue
         nxt = next((v for v in p["vids"] if v not in done and st.available(v)), None)
         if nxt and nxt not in used and nxt not in reasons and passes(nxt, st, length):
-            reasons[nxt] = {"kind": "next", "text": f"Next in: {p['name']}", "playlist": p["id"], "pin": bool(p["pin"])}
+            reasons[nxt] = {"kind": "next", "text": tr("Next in: {name}", name=p["name"]), "playlist": p["id"], "pin": bool(p["pin"])}
             nexts.append(nxt)
     # Pinned playlists are all there, every day; the others fill what is left of the few places. "Watch later"
     # is the queue filled one click at a time, so its next video is always among them
@@ -938,8 +1028,8 @@ def build_mix(c, length=""):
             continue
         per_channel[e["channel"]] += 1
         uploads.append(e["vid"])
-        reasons[e["vid"]] = {"kind": "upload", "text": "New from a channel you follow" if st.is_new(e["vid"])
-                             else "From a channel you follow"}
+        reasons[e["vid"]] = {"kind": "upload", "text": tr("New from a channel you follow") if st.is_new(e["vid"])
+                             else tr("From a channel you follow")}
     used |= set(uploads)
 
     # 3. The back catalogs of followed channels: older videos, sampled by how much they were watched on YouTube
@@ -957,7 +1047,7 @@ def build_mix(c, length=""):
             continue
         per_channel[e["channel"]] += 1
         catalog.append(e["vid"])
-        reasons[e["vid"]] = {"kind": "catalog", "text": "From the back catalog of a channel you follow"}
+        reasons[e["vid"]] = {"kind": "catalog", "text": tr("From the back catalog of a channel you follow")}
     used |= set(catalog)
 
     # 4. From channels you might like: one recent upload each from a few of the suggested channels, the better
@@ -979,7 +1069,7 @@ def build_mix(c, length=""):
     def out(vids):
         return [dict(card(v, st), reason=reasons.get(v)) for v in vids]
     for v in cont:
-        reasons.setdefault(v, {"kind": "continue", "text": "Continue watching"})
+        reasons.setdefault(v, {"kind": "continue", "text": tr("Continue watching")})
 
     # The large pick: most days one from the back catalogs, some days a new upload or a suggestion instead.
     new_ups = [v for v in uploads if st.is_new(v)]
@@ -1023,7 +1113,7 @@ def boot():
         return {"has_key": has_key(),
                 "settings": st.settings, "home_max_len": st.home_max_len, "watch_later": st.later_id,
                 "speed": st.speed, "dl_quality": st.dl_quality, "sb": st.sb,
-                "sb_cats": {k: {"name": d[0], "color": d[2]} for k, d in SB_CATS.items()},
+                "sb_cats": {k: {"name": tr(d[0]), "color": d[2]} for k, d in SB_CATS.items()},
                 "imported": {t: c.execute(f"select count(*) from {t} where src='takeout'").fetchone()[0]
                              for t in ("watched", "ratings")},
                 "follows": [{"name": n, "new": new_by[n]} for n in sorted(st.follows, key=str.lower)],
@@ -1056,8 +1146,8 @@ def match(vid, toks, st):
         return 0.0
     key = (vid, e["title"], e["channel"])
     if key not in _vwords:
-        t = words(e["title"])
-        _vwords[key] = (frozenset(t), frozenset(words(e["channel"])), " ".join(t))
+        t, ch = words(e["title"]), words(e["channel"])
+        _vwords[key] = (frozenset(t), frozenset(ch), " ".join(t), " ".join(ch))
     return relevance(toks, _vwords[key])
 
 
@@ -1071,7 +1161,7 @@ def respell(toks, st):
     pool = [w for w in vocab if len(w) >= 3]
     out = []
     for t in toks:
-        near = [] if t in vocab or len(t) < 4 else difflib.get_close_matches(t, pool, n=5, cutoff=0.78)
+        near = [] if t in vocab or len(t) < 4 or CJK.search(t) else difflib.get_close_matches(t, pool, n=5, cutoff=0.78)
         out.append(max(near, key=lambda w: (round(difflib.SequenceMatcher(None, t, w).ratio(), 1), vocab[w])) if near else t)
     return out
 
@@ -1121,9 +1211,9 @@ def videos(q: str = "", len: str = "", channel: str = "", unwatched: int = 0, pa
         d = card(vid, st)
         if toks:  # say why a video is among the results
             if vid in st.in_pl:
-                d["reason"] = {"kind": "own", "text": f"In your playlist: {st.in_pl[vid][1]}", "playlist": st.in_pl[vid][0]}
+                d["reason"] = {"kind": "own", "text": tr("In your playlist: {name}", name=st.in_pl[vid][1]), "playlist": st.in_pl[vid][0]}
             elif d["upload"] and d["followed"]:
-                d["reason"] = {"kind": "own", "text": "From a channel you follow"}
+                d["reason"] = {"kind": "own", "text": tr("From a channel you follow")}
         return d
     per = 48
     pages = max(1, -(-hits.__len__() // per))
@@ -1162,7 +1252,9 @@ def youtube_search(c, q):
     row = c.execute("select vids, ts from ytsearch where q=?", (key,)).fetchone()
     if row and row["ts"] > time.time() - YT_SEARCH_FRESH:
         return json.loads(row["vids"])
-    r = yt("search", part="id", type="video", q=q, maxResults=50)  # 100 quota units
+    lang = prof_lang()
+    where = {"relevanceLanguage": lang, **({"regionCode": profiles()[lang]["region"]} if profiles()[lang]["region"] else {})} if lang else {}
+    r = yt("search", part="id", type="video", q=q, maxResults=50, **where)  # 100 quota units
     ids = list(dict.fromkeys(i["id"]["videoId"] for i in r.get("items", []) if i.get("id", {}).get("videoId")))
     known = {r["vid"]: r["dur"] for r in c.execute("select vid, dur from videos")}
     need = [v for v in ids if v not in known]
@@ -1171,6 +1263,9 @@ def youtube_search(c, q):
             add_video(c, vid, i)
             known[vid] = i["dur"]
     vids = [v for v in ids if (known.get(v) or 0) >= MIN_UPLOAD_SECONDS]
+    if lang:  # in a language profile, not the videos YouTube says are spoken in another language
+        other = {r[0] for r in c.execute("select vid from videos where lang is not null and lang != ?", (lang.split("-")[0],))}
+        vids = [v for v in vids if v not in other]
     c.execute("insert into ytsearch(q, vids, ts) values(?,?,?) on conflict(q) do update set vids=excluded.vids, ts=excluded.ts",
               (key, json.dumps(vids), time.time()))
     forget_old_searches(c)
@@ -1204,7 +1299,7 @@ def video(vid: str, pl: int | None = None):
     with db() as c:
         st = snapshot(c)
         if vid not in st.videos:
-            raise HTTPException(404, "No such video")
+            raise HTTPException(404, tr("No such video"))
         d = card(vid, st)
         d["in_playlists"] = [r[0] for r in c.execute("select playlist_id from items where vid=?", (vid,))]
         d["today"] = today_tally(c)
@@ -1317,7 +1412,7 @@ def review():
             prev += secs
             continue
         per_day[day] += secs
-        by_channel[(st.videos.get(vid) or {}).get("channel") or "Unknown"] += secs
+        by_channel[(st.videos.get(vid) or {}).get("channel") or tr("Unknown")] += secs
     done = sorted(((v, t) for v, t in st.watched.items() if t >= t0 and v in st.videos), key=lambda x: -x[1])
     rated = [st.ratings.get(v, 0) for v, _ in done]
 
@@ -1466,7 +1561,7 @@ def sponsor(vid: str):
             with db() as c:
                 c.execute("insert or replace into sponsor(vid, segs, ts) values(?,?,?)", (vid, json.dumps(segs), time.time()))
                 c.execute("delete from sponsor where ts < ?", (time.time() - SB_KEEP,))
-    return {"segs": [dict(g, act=acts[g["cat"]], name=SB_CATS[g["cat"]][0], color=SB_CATS[g["cat"]][2])
+    return {"segs": [dict(g, act=acts[g["cat"]], name=tr(SB_CATS[g["cat"]][0]), color=SB_CATS[g["cat"]][2])
                      for g in segs if acts.get(g["cat"]) in ("skip", "ask")]}
 
 
@@ -1504,7 +1599,7 @@ def follow(payload: dict = Body(...)):
     An unfollowed channel's kept uploads are forgotten, unless it is among the suggestions."""
     name, cid = (payload.get("channel") or "").strip(), payload.get("cid") or None
     if not name:
-        raise HTTPException(400, "No channel given")
+        raise HTTPException(400, tr("No channel given"))
     with db() as c:
         if payload.get("follow", True):
             c.execute("insert or ignore into follows(channel, channel_id, ts) values(?,?,?)",
@@ -1535,10 +1630,10 @@ def find_channel(s):
         h = re.search(r"@([\w.-]+)", s)
         handle = h.group(1) if h else s
         if not re.fullmatch(r"[\w.-]+", handle):
-            raise HTTPException(400, "Paste a channel URL like https://www.youtube.com/@handle")
+            raise HTTPException(400, tr("Paste a channel URL like https://www.youtube.com/@handle"))
         r = yt("channels", part="snippet", forHandle="@" + handle)
     if not r.get("items"):
-        raise HTTPException(404, "YouTube has no channel matching that")
+        raise HTTPException(404, tr("YouTube has no channel matching that"))
     return r["items"][0]
 
 
@@ -1637,7 +1732,7 @@ def suggest_dismiss(payload: dict = Body(...)):
     """"Not interested" in a suggested channel (dismissed true), or take that back."""
     cid = payload.get("cid")
     if not isinstance(cid, str) or not re.fullmatch(r"UC[\w-]{22}", cid):
-        raise HTTPException(400, "No channel given")
+        raise HTTPException(400, tr("No channel given"))
     with db() as c:
         c.execute("insert into suggest(cid, name, dismissed) values(?,?,?) on conflict(cid) do update set "
                   "dismissed=excluded.dismissed, name=coalesce(suggest.name, excluded.name)",
@@ -1655,7 +1750,7 @@ def suggest_refresh():
 
 def yt_key_check():
     if not has_key():
-        raise HTTPException(400, "This needs a YouTube API key: start the app with YOUTUBE_API_KEY set (see Settings).")
+        raise HTTPException(400, tr("This needs a YouTube API key: start the app with YOUTUBE_API_KEY set (see Settings)."))
 
 
 # ---- playlists
@@ -1663,7 +1758,7 @@ def yt_key_check():
 def playlist_detail(c, pid, st=None):
     p = c.execute("select * from playlists where id=?", (pid,)).fetchone()
     if not p:
-        raise HTTPException(404, "No such playlist")
+        raise HTTPException(404, tr("No such playlist"))
     st = st or snapshot(c)
     vids = [r[0] for r in c.execute("select vid from items where playlist_id=? order by pos", (pid,))]
     pending = sum(v not in st.videos for v in vids)  # imported without a key: no details yet
@@ -1690,7 +1785,7 @@ def playlists():
 def playlist_create(payload: dict = Body(...)):
     name = (payload.get("name") or "").strip()[:120]
     if not name:
-        raise HTTPException(400, "Give the playlist a name")
+        raise HTTPException(400, tr("Give the playlist a name"))
     with db() as c:
         pid = c.execute("insert into playlists(id, name, ts) values(?, ?, ?)", (new_pid(), name, time.time())).lastrowid
         if payload.get("vid"):
@@ -1709,7 +1804,7 @@ def sync_playlist(c, pid):
     kept and videos removed here do not come back. Also fills in videos that were imported without a key."""
     p = c.execute("select * from playlists where id=?", (pid,)).fetchone()
     if not p:
-        raise HTTPException(404, "No such playlist")
+        raise HTTPException(404, tr("No such playlist"))
     yt_key_check()
     order = [r[0] for r in c.execute("select vid from items where playlist_id=? order by pos", (pid,))]
     listed, new, drop = [], [], set()
@@ -1737,7 +1832,7 @@ def playlist_import(payload: dict = Body(...)):
     s = (payload.get("url") or "").strip()
     m = re.search(r"[?&]list=([\w-]+)", s) or re.fullmatch(r"([\w-]{13,})", s)
     if not m:
-        raise HTTPException(400, "Paste a YouTube playlist URL (it should contain list=...)")
+        raise HTTPException(400, tr("Paste a YouTube playlist URL (it should contain list=...)"))
     yt_id = m.group(1)
     with db() as c:
         old = c.execute("select id from playlists where yt_id=?", (yt_id,)).fetchone()
@@ -1745,7 +1840,7 @@ def playlist_import(payload: dict = Body(...)):
             return {**sync_playlist(c, old[0]), "synced": True}
     info = yt("playlists", part="snippet", id=yt_id)
     if not info.get("items"):
-        raise HTTPException(404, "YouTube has no public playlist with that id")
+        raise HTTPException(404, tr("YouTube has no public playlist with that id"))
     name = info["items"][0]["snippet"]["title"]
     vids = yt_playlist_vids(yt_id)
     with db() as c:
@@ -1918,7 +2013,7 @@ def playlist_delete(pid: int):
 def playlist_add(pid: int, payload: dict = Body(...)):
     with db() as c:
         if not c.execute("select 1 from playlists where id=?", (pid,)).fetchone():
-            raise HTTPException(404, "No such playlist")
+            raise HTTPException(404, tr("No such playlist"))
         pos = c.execute("select coalesce(max(pos), 0) + 1 from items where playlist_id=?", (pid,)).fetchone()[0]
         c.execute("insert or ignore into items(playlist_id, vid, pos) values(?,?,?)", (pid, payload["vid"], pos))
     return {"ok": True}
@@ -2011,7 +2106,7 @@ def parse_history(data):
         try:
             items = json.loads(text)
         except ValueError:
-            raise HTTPException(400, "That file is not complete JSON. Pick watch-history.json from a Takeout export.")
+            raise HTTPException(400, tr("That file is not complete JSON. Pick watch-history.json from a Takeout export."))
         for r in items:
             if not isinstance(r, dict) or r.get("header") == "YouTube Music":
                 continue
@@ -2046,7 +2141,7 @@ async def takeout_file(request: Request, token: str, name: str):
     """One file of an export, as the request body (watch histories run to tens of megabytes)."""
     data = await request.body()
     if len(data) > 300_000_000:
-        raise HTTPException(400, f"{name} is too large to be part of a YouTube export")
+        raise HTTPException(400, tr("{name} is too large to be part of a YouTube export", name=name))
     for k in [k for k in _takeout if k != token]:
         del _takeout[k]
     t = _takeout.setdefault(token, {"history": {}, "subs": {}, "csv": []})
@@ -2081,7 +2176,7 @@ def takeout_parts(t):
 def takeout_get(token):
     t = _takeout.get(token)
     if t is None:
-        raise HTTPException(400, "Pick the files again: the app restarted since they were read.")
+        raise HTTPException(400, tr("Pick the files again: the app restarted since they were read."))
     return t
 
 
@@ -2091,8 +2186,8 @@ def takeout_summary(token: str):
     lists, likes = takeout_parts(t)
     hist = t["history"]
     if not (hist or likes or t["subs"] or lists):
-        raise HTTPException(400, "Nothing from YouTube in there. Pick the Takeout .zip, its unzipped folder, "
-                                 "or files from its \"YouTube and YouTube Music\" folder.")
+        raise HTTPException(400, tr("Nothing from YouTube in there. Pick the Takeout .zip, its unzipped folder, "
+                                    "or files from its \"YouTube and YouTube Music\" folder."))
     out = {}
     with db() as c:
         st = snapshot(c)
@@ -2156,7 +2251,47 @@ def takeout_forget():
 
 @app.get("/")
 def index():
-    return FileResponse(ROOT / "static" / "index.html", headers={"Cache-Control": "no-cache"})
+    """The page, told which profile it is: window.PT (see the top of app.js) carries the profile's address prefix,
+    its language and its translations, and the list of profiles to switch between."""
+    p = PROFILE.get()
+    all_ = profiles()
+    pt = {"base": "/" + p if p else "", "lang": all_[p]["lang"], "dict": lang_dict(p) if p else None,
+          "profiles": [{"base": "/" + k if k else "", "lang": v["lang"], "name": v["name"], "english": v["english"]}
+                       for k, v in all_.items()]}
+    page = (ROOT / "static" / "index.html").read_text("utf-8")
+    js = json.dumps(pt, ensure_ascii=False).replace("</", "<\\/")
+    page = page.replace('<html lang="en">', f'<html lang="{all_[p]["lang"]}">', 1)
+    page = page.replace('<script src="/static/app.js">', f'<script>window.PT = {js};</script>\n<script src="/static/app.js">', 1)
+    return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+
+
+class ProfilePrefix:
+    """/<lang>/... is the language profile <lang> (one with an i18n/<lang>.json): the prefix is taken off the path,
+    so the routes above serve every profile, and PROFILE is set for the request (db() then opens that profile's
+    database). /<lang> alone is sent on to /<lang>/, where the page's relative world begins."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope["path"]
+            seg = path.split("/", 2)[1]
+            if seg and seg != "api" and seg != "static" and re.fullmatch(r"[a-z]{2,3}(-[A-Za-z]{2,4})?", seg) \
+                    and (I18N / f"{seg}.json").exists():
+                if path == "/" + seg:
+                    return await RedirectResponse("/" + seg + "/")(scope, receive, send)
+                rest = path[len(seg) + 1:]
+                scope = dict(scope, path=rest, raw_path=rest.encode())
+                tok = PROFILE.set(seg)
+                try:
+                    return await self.app(scope, receive, send)
+                finally:
+                    PROFILE.reset(tok)
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(ProfilePrefix)  # (added last, so it runs first: before the Access check)

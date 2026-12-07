@@ -1,12 +1,13 @@
 #!/bin/bash
-# Pull a consistent copy of the server's state.db into server-backup/ here.
+# Pull a consistent copy of the server's databases into server-backup/ here: state.db, and state-<lang>.db for
+# each language profile.
 #
 # The server holds the live data and no backup credentials; the laptop's daily restic job runs this first
 # (ExecStartPre in ~/.config/systemd/user/restic-backup@frequent.service.d/), so the copy ends up in the backup.
 #
 #   scripts/pull_server_backup.sh [ssh-host]     # default: $PT_SERVER, else "rdwhite-vps" (~/.ssh/config)
 #
-# Restore: stop the container, copy server-backup/state.db to ~/personaltube/data/ on the server, start it again.
+# Restore: stop the container, copy server-backup/state.db and state-*.db to ~/personaltube/data/ on the server, start it again.
 set -euo pipefail
 
 HOST="${1:-${PT_SERVER:-rdwhite-vps}}"
@@ -26,20 +27,28 @@ mkdir -p "$DEST"
 TMP="$(mktemp -d "$DEST/.incoming.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-# SQLite's online backup, run inside the container: safe while the server is writing.
+# SQLite's online backup of each database, run inside the container: safe while the server is writing.
 "${SSH[@]}" "$HOST" "cd $REMOTE_DIR && docker compose exec -T web python -c '
-import sqlite3
-src = sqlite3.connect(\"/app/data/state.db\")
-dst = sqlite3.connect(\"/app/data/backup-snapshot.db\")
-src.backup(dst)
-dst.close()
+import pathlib, sqlite3
+out = pathlib.Path(\"/app/data/backup-snapshot\")
+out.mkdir(exist_ok=True)
+for f in [pathlib.Path(\"/app/data/state.db\"), *pathlib.Path(\"/app/data\").glob(\"state-*.db\")]:
+    src, dst = sqlite3.connect(f), sqlite3.connect(out / f.name)
+    src.backup(dst)
+    dst.close()
+    src.close()
 '"
-scp -q -o BatchMode=yes "$HOST:$REMOTE_DIR/data/backup-snapshot.db" "$TMP/state.db"
-"${SSH[@]}" "$HOST" "rm -f $REMOTE_DIR/data/backup-snapshot.db"
+scp -q -o BatchMode=yes "$HOST:$REMOTE_DIR/data/backup-snapshot/*.db" "$TMP/"
+"${SSH[@]}" "$HOST" "rm -rf $REMOTE_DIR/data/backup-snapshot"
 
-CHECK="$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("pragma integrity_check").fetchone()[0])' "$TMP/state.db")"
-[ "$CHECK" = "ok" ] || { echo "personaltube backup: the downloaded database failed its integrity check ($CHECK)" >&2; exit 1; }
+for f in "$TMP"/*.db; do
+    CHECK="$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("pragma integrity_check").fetchone()[0])' "$f")"
+    [ "$CHECK" = "ok" ] || { echo "personaltube backup: $(basename "$f") failed its integrity check ($CHECK)" >&2; exit 1; }
+done
+[ -f "$TMP/state.db" ] || { echo "personaltube backup: no state.db came down" >&2; exit 1; }
 
-mv -f "$TMP/state.db" "$DEST/state.db"
+for f in "$TMP"/*.db; do
+    mv -f "$f" "$DEST/$(basename "$f")"
+    echo "personaltube backup: $(basename "$f") ($(du -h "$DEST/$(basename "$f")" | cut -f1)) pulled from $HOST"
+done
 date -Is > "$DEST/pulled-at"
-echo "personaltube backup: state.db ($(du -h "$DEST/state.db" | cut -f1)) pulled from $HOST"

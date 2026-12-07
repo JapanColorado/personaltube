@@ -3,6 +3,40 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = encodeURIComponent;
 
+// The language profile this page is, set by the server in index.html: base is '' for the default (English)
+// profile and '/<lang>' for another, whose data (follows, playlists, history, settings) is a database of its own.
+const PT = window.PT || { base: '', lang: 'en', dict: null, profiles: [] };
+
+// ---- translation. Another profile's language comes with a dictionary (PT.dict, from i18n/<lang>.json) from the
+// English of each string to its own; a string it lacks stays English. Placeholders are {name}.
+// t(s, params): plain text, for attributes, toasts and the tab title (escape it where it goes into markup).
+// T(s, params): markup. A translated string comes in a <span class="tr" data-en="…"> that carries its English, shown
+// on hover or a long press (see enTip). Params are raw text and escaped here, once; one that is markup already goes
+// in as H(html). tn()/Tn() pick between the singular and plural key by n, so the dictionary holds whole sentences.
+const LOC = PT.lang === 'en' ? undefined : PT.lang;   // for toLocaleString() and the like; undefined keeps English as it was
+const H = html => ({ html });
+const tdict = s => PT.dict && typeof PT.dict[s] === 'string' ? PT.dict[s] : null;
+// the text of a piece of markup; with `en`, the translated pieces in it are put back in English
+function htmlText(html, en) {
+  const tp = document.createElement('template');
+  tp.innerHTML = html;
+  if (en) tp.content.querySelectorAll('[data-en]').forEach(x => x.replaceWith(x.dataset.en));
+  return tp.content.textContent;
+}
+const fillText = (s, params, en) => params ? s.replace(/\{(\w+)\}/g, (m, k) => k in params
+  ? (params[k] && params[k].html !== undefined ? htmlText(params[k].html, en) : String(params[k])) : m) : s;
+const fillHtml = (s, params) => s.split(/(\{\w+\})/).map((x, i) => i % 2 && params && x.slice(1, -1) in params
+  ? (v => v && v.html !== undefined ? v.html : esc(v))(params[x.slice(1, -1)]) : esc(x)).join('');
+const t = (s, params) => fillText(tdict(s) ?? s, params);
+function T(s, params) {
+  const tr = tdict(s);
+  if (tr === null || tr === s) return fillHtml(s, params);
+  return `<span class="tr" data-en="${esc(fillText(s, params, true))}">${fillHtml(tr, params)}</span>`;
+}
+const tn = (n, one, many, params) => t(n === 1 ? one : many, { n, ...params });
+const Tn = (n, one, many, params) => T(n === 1 ? one : many, { n, ...params });
+// what goes between two sentences: Japanese puts nothing there
+const SP = /^(ja|zh)/.test(PT.lang) ? '' : ' ';
 let B = null;                       // boot data: settings, follows, playlists, today's tally
 const CARDS = {};                   // vid -> last card object rendered
 
@@ -50,9 +84,9 @@ async function api(path, body, method) {
     ? { method: method || 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}), keepalive: path.startsWith('/progress/') }
     : undefined;
   let r;
-  try { r = await fetch('/api' + path, { redirect: 'manual', ...opts }); } catch (e) { signedOut(); throw new Error('the server could not be reached'); }
+  try { r = await fetch(PT.base + '/api' + path, { redirect: 'manual', ...opts }); } catch (e) { signedOut(); throw new Error(t('the server could not be reached')); }
   // Cloudflare Access answers a request whose login has run out with a redirect to its login page
-  if (r.type === 'opaqueredirect' || r.status === 401) { signedOut(); throw new Error('the login has run out'); }
+  if (r.type === 'opaqueredirect' || r.status === 401) { signedOut(); throw new Error(t('the login has run out')); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : r.statusText);
   return j;
@@ -66,21 +100,21 @@ function signedOut() {
   signedOutShown = true;
   const el = document.createElement('div');
   el.className = 'note err signedout';
-  el.innerHTML = 'Lost touch with the server: the login may have run out, or the connection dropped. <button class="pill" onclick="location.reload()">Sign in again</button>';
+  el.innerHTML = `${T('Lost touch with the server: the login may have run out, or the connection dropped.')} <button class="pill" onclick="location.reload()">${T('Sign in again')}</button>`;
   document.body.prepend(el);
 }
 
 // A toast can carry one way back: `undo` is a function, offered as an Undo button for a few seconds.
 let toastTimer, toastUndo = null;
 function toast(msg, undo) {
-  const t = $('#toast');
+  const box = $('#toast');
   toastUndo = undo || null;
-  t.innerHTML = `<span>${esc(msg)}</span>` + (undo ? '<button data-act="undo">Undo</button>' : '');
-  t.classList.add('on'); t.classList.toggle('act', !!undo);
+  box.innerHTML = `<span>${esc(msg)}</span>` + (undo ? `<button data-act="undo">${T('Undo')}</button>` : '');
+  box.classList.add('on'); box.classList.toggle('act', !!undo);
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.classList.remove('on', 'act'); toastUndo = null; }, undo ? 8000 : 4500);
+  toastTimer = setTimeout(() => { box.classList.remove('on', 'act'); toastUndo = null; }, undo ? 8000 : 4500);
 }
-const fail = e => toast('Something went wrong: ' + e.message);
+const fail = e => toast(t('Something went wrong: {why}', { why: e.message }));
 
 function fmtDur(s) {
   if (!s) return '';
@@ -103,7 +137,7 @@ function thumb(v, q = 'mqdefault') {
 }
 const timg = (v, q = 'mqdefault', lazy = true) => `<img ${lazy ? 'loading="lazy" ' : ''}src="${thumb(v, q)}" data-tv="${v.vid}" data-q="${q}" alt="">`;
 const ttl = v => (B.settings.dearrow && v.da && v.da.title) || v.title;
-const tip = v => ttl(v) === v.title ? v.title : 'Original title: ' + v.title;
+const tip = v => ttl(v) === v.title ? v.title : t('Original title: {title}', { title: v.title });
 // A video's address; opened from a playlist it carries the playlist along, so the end screen offers that one's next
 const vhref = (v, play) => {
   const pl = v.pl || (v.reason && v.reason.playlist), q = [play ? 'play=1' : '', pl ? 'pl=' + pl : ''].filter(Boolean).join('&');
@@ -111,11 +145,13 @@ const vhref = (v, play) => {
 };
 const vt = v => `<a class="vt" data-tt href="${vhref(v)}" title="${esc(tip(v))}">${esc(ttl(v))}</a>`;
 const initial = name => esc((String(name || '?').trim()[0] || '?'));
-const seenTitle = on => on ? 'Unmark as watched' : 'Mark as watched';
-const seenLabel = on => on ? 'Watched' : 'Mark watched';
-const laterTitle = on => on ? 'Remove from Watch later' : 'Watch later';
-const laterPill = v => `<button class="pill ${v.later ? 'on' : ''}" data-act="later" title="${laterTitle(v.later)}">${I.clock}<span class="lbl">Watch later</span></button>`;
-const followBtn = (channel, on, cid) => `<button class="pill ${on ? '' : 'solid'}" data-follow="${esc(channel)}" ${cid ? `data-cid="${esc(cid)}"` : ''} data-on="${on ? 1 : 0}">${on ? 'Following' : 'Follow'}</button>`;
+// (f: t for an attribute, T for markup)
+const seenTitle = (on, f = t) => on ? f('Unmark as watched') : f('Mark as watched');
+const seenLabel = on => on ? T('Watched') : T('Mark watched');
+const laterTitle = (on, f = t) => on ? f('Remove from Watch later') : f('Watch later');
+const laterPill = v => `<button class="pill ${v.later ? 'on' : ''}" data-act="later" title="${esc(laterTitle(v.later))}">${I.clock}<span class="lbl">${T('Watch later')}</span></button>`;
+const followLabel = on => on ? T('Following') : T('Follow');
+const followBtn = (channel, on, cid) => `<button class="pill ${on ? '' : 'solid'}" data-follow="${esc(channel)}" ${cid ? `data-cid="${esc(cid)}"` : ''} data-on="${on ? 1 : 0}">${followLabel(on)}</button>`;
 
 // ---------------------------------------------------------------- pieces
 
@@ -125,41 +161,44 @@ function badges(v) {
     const to = v.reason.playlist ? `#/playlist/${v.reason.playlist}` : v.reason.discover ? '#/discover' : '';
     h += `<span class="via ${esc(v.reason.kind)}">${to ? `<a href="${to}">${esc(v.reason.text)}</a>` : esc(v.reason.text)}</span>`;
   }
-  if (v.new && !B.settings.calm) h += '<span class="via new">New</span>';
+  if (v.new && !B.settings.calm) h += `<span class="via new">${T('New')}</span>`;
   return h;
 }
 const chanLink = v => `<a href="#/channel/${enc(v.channel)}">${esc(v.channel)}</a>`;
 const trim1 = n => n.toFixed(1).replace(/\.0$/, '');
 function fmtViews(n) {
   if (n == null) return '';
+  // another language counts in its own way ("1.2万", "120万" in Japanese)
+  if (LOC) return n === 1 ? t('1 view') : t('{n} views', { n: new Intl.NumberFormat(LOC, { notation: 'compact' }).format(n) });
   if (n >= 1e9) return trim1(n / 1e9) + 'B views';
   if (n >= 1e6) return trim1(n / 1e6) + 'M views';
   if (n >= 1e4) return Math.round(n / 1e3) + 'K views';
   if (n >= 1e3) return trim1(n / 1e3) + 'K views';
   return n === 1 ? '1 view' : n + ' views';
 }
-function ago(iso) {             // "8 years ago", as YouTube writes it
+const AGO = [[365, '{n} year ago', '{n} years ago'], [30, '{n} month ago', '{n} months ago'], [7, '{n} week ago', '{n} weeks ago'], [1, '{n} day ago', '{n} days ago']];
+function ago(iso) {             // "8 years ago", as YouTube writes it (markup)
   if (!iso) return '';
   const days = Math.floor((Date.now() - new Date(iso + 'T00:00:00')) / 864e5);
-  if (!(days >= 1)) return 'today';
-  for (const [unit, len] of [['year', 365], ['month', 30], ['week', 7], ['day', 1]]) {
+  if (!(days >= 1)) return T('today');
+  for (const [len, one, many] of AGO) {
     const n = Math.floor(days / len);
-    if (n >= 1) return `${n} ${unit}${n > 1 ? 's' : ''} ago`;
+    if (n >= 1) return Tn(n, one, many);
   }
 }
 // "1.2M views · 8 years ago"; the calm setting leaves the view count out
 function factLine(v) {
   return [B.settings.calm ? '' : fmtViews(v.views), v.pub ? `<span title="${esc(v.pub)}">${ago(v.pub)}</span>` : ''].filter(Boolean).join(' &middot; ');
 }
-const fmtMin = s => { const m = Math.round(s / 60); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
+const fmtMin = s => { const m = Math.round(s / 60); return m >= 60 ? t('{h} h {m} min', { h: Math.floor(m / 60), m: m % 60 }) : t('{m} min', { m }); };
 // "Today: 2 videos, 47 min" from the server's tally of actual playback; empty until a minute has been played
-const tallyText = t => t && t.secs >= 60 ? `Today: ${t.videos} video${t.videos === 1 ? '' : 's'}, ${fmtMin(t.secs)}` : '';
+const tallyText = x => x && x.secs >= 60 ? tn(x.videos, 'Today: {n} video, {time}', 'Today: {n} videos, {time}', { time: fmtMin(x.secs) }) : '';
 function thumbBox(v, q) {
   return `<div class="thumb"><a href="${vhref(v)}" tabindex="-1" aria-hidden="true">${timg(v, q)}${v.dur ? `<span class="dur">${fmtDur(v.dur)}</span>` : ''}${v.frac ? `<span class="tprog"><i style="width:${Math.round(v.frac * 100)}%"></i></span>` : ''}</a>
-    <button class="tbtn" data-act="seen" title="${seenTitle(v.watched)}" aria-label="${seenTitle(v.watched)}">${I.check}</button>
-    <button class="tbtn later ${v.later ? 'on' : ''}" data-act="later" title="${laterTitle(v.later)}" aria-label="${laterTitle(v.later)}">${I.clock}</button></div>`;
+    <button class="tbtn" data-act="seen" title="${esc(seenTitle(v.watched))}" aria-label="${esc(seenTitle(v.watched))}">${I.check}</button>
+    <button class="tbtn later ${v.later ? 'on' : ''}" data-act="later" title="${esc(laterTitle(v.later))}" aria-label="${esc(laterTitle(v.later))}">${I.clock}</button></div>`;
 }
-const kebab = '<button class="ibtn kebab" data-act="menu" aria-label="More actions" title="More actions">' + I.more + '</button>';
+const kebab = `<button class="ibtn kebab" data-act="menu" aria-label="${esc(t('More actions'))}" title="${esc(t('More actions'))}">` + I.more + '</button>';
 function card(v) {
   CARDS[v.vid] = v;
   dlMark(v);
@@ -182,12 +221,12 @@ function compact(v) {
     <div class="text">${vt(v)}
       <div class="sub">${chanLink(v)}</div>${facts ? `<div class="sub">${facts}</div>` : ''}</div></div>`;
 }
-const grid = items => items.length ? `<div class="grid">${items.map(card).join('')}</div>` : '<p class="empty">Nothing here yet.</p>';
+const grid = items => items.length ? `<div class="grid">${items.map(card).join('')}</div>` : `<p class="empty">${T('Nothing here yet.')}</p>`;
 
 // Filters: a Filters button, a chip per active filter, and a collapsed panel of options.
 // Every option is a link that sets one parameter in the page's own address (clicking the active one clears it),
 // so filters belong to one page, show in its URL and are gone when you leave. A search sorts best match first by
-// default; other lists newest first.
+// default; other lists newest first. (The names are English keys, translated where they are drawn.)
 const filterGroups = (search) => ({
   len: ['Duration', [['short', 'Under 20 minutes'], ['medium', '20–60 minutes'], ['long', 'Over 1 hour']]],
   sort: ['Sort by', search ? [['', 'Best match'], ['date', 'Newest'], ['views', 'Most viewed']] : [['', 'Newest'], ['views', 'Most viewed']]],
@@ -203,23 +242,29 @@ function filterBar(base, keep, f, extra = '', head = '') {
   const g = filterGroups(!!keep.q);
   const link = (k, v) => href(base, { ...keep, ...f, [k]: f[k] === v ? '' : v });
   const chips = Object.keys(f).filter(k => f[k]).map(k =>
-    `<a class="chip on" href="${link(k, f[k])}" title="Remove filter">${esc(g[k][1].find(([v]) => v === f[k])[1])}<span>&times;</span></a>`);
-  const btn = `<button class="pill" data-act="filters" aria-expanded="false">${I.tune} Filters</button>`;
+    `<a class="chip on" href="${link(k, f[k])}" title="${esc(t('Remove filter'))}">${T(g[k][1].find(([v]) => v === f[k])[1])}<span>&times;</span></a>`);
+  const btn = `<button class="pill" data-act="filters" aria-expanded="false">${I.tune} ${T('Filters')}</button>`;
   return `<div class="filterbar ${head ? 'headed' : ''}">
       ${head || btn}${chips.join('')}
       <span class="grow"></span>${extra}${head ? btn : ''}</div>
-    <div class="filters" hidden>${Object.keys(f).map(k => `<div><h4>${g[k][0]}</h4>
-      ${g[k][1].map(([v, label]) => `<a href="${link(k, v)}" class="${f[k] === v ? 'on' : ''}">${esc(label)}</a>`).join('')}</div>`).join('')}</div>`;
+    <div class="filters" hidden>${Object.keys(f).map(k => `<div><h4>${T(g[k][0])}</h4>
+      ${g[k][1].map(([v, label]) => `<a href="${link(k, v)}" class="${f[k] === v ? 'on' : ''}">${T(label)}</a>`).join('')}</div>`).join('')}</div>`;
 }
 
 const SIDE_FOLLOWS = 8;             // sidebar shows this many followed channels, new uploads first
 function renderSide() {
-  $('#sidemore').innerHTML = `
-    <h4>Following</h4>
-    ${[...B.follows].sort((x, y) => y.new - x.new).slice(0, SIDE_FOLLOWS).map(f => `<a class="item" href="#/channel/${enc(f.name)}"><span class="name">${esc(f.name)}</span>${f.new && !B.settings.calm ? `<span class="dot" title="${f.new} new"></span><span class="n">${f.new}</span>` : ''}</a>`).join('') || '<a class="item muted" href="#/following"><span class="name">Follow a channel</span></a>'}
-    ${B.follows.length > SIDE_FOLLOWS ? `<a class="item muted" href="#/following/channels"><span class="name">Show all ${B.follows.length}</span></a>` : ''}
-    <h4>Playlists</h4>
-    ${B.playlists.map(p => `<a class="item" href="#/playlist/${p.id}"><span class="name">${esc(p.name)}</span><span class="n">${p.done}/${p.total}</span></a>`).join('') || '<a class="item muted" href="#/playlists"><span class="name">Make a playlist</span></a>'}`;
+  $('#sidemore').innerHTML = `${profileLinks()}
+    <h4>${T('Following')}</h4>
+    ${[...B.follows].sort((x, y) => y.new - x.new).slice(0, SIDE_FOLLOWS).map(f => `<a class="item" href="#/channel/${enc(f.name)}"><span class="name">${esc(f.name)}</span>${f.new && !B.settings.calm ? `<span class="dot" title="${esc(t('{n} new', { n: f.new }))}"></span><span class="n">${f.new}</span>` : ''}</a>`).join('') || `<a class="item muted" href="#/following"><span class="name">${T('Follow a channel')}</span></a>`}
+    ${B.follows.length > SIDE_FOLLOWS ? `<a class="item muted" href="#/following/channels"><span class="name">${T('Show all {n}', { n: B.follows.length })}</span></a>` : ''}
+    <h4>${T('Playlists')}</h4>
+    ${B.playlists.map(p => `<a class="item" href="#/playlist/${p.id}"><span class="name">${esc(p.name)}</span><span class="n">${p.done}/${p.total}</span></a>`).join('') || `<a class="item muted" href="#/playlists"><span class="name">${T('Make a playlist')}</span></a>`}`;
+}
+// The language profiles, each a world of its own at its own address (/ and /<lang>/): links to switch between them.
+// A profile's name is written in its own language, with the English beside it on hover.
+function profileLinks() {
+  if (PT.profiles.length < 2) return '';
+  return `<h4>${T('Language')}</h4>` + PT.profiles.map(p => `<a class="item${p.base === PT.base ? ' on' : ''}" href="${esc(p.base)}/" lang="${esc(p.lang)}" title="${esc(p.english)}"><span class="name">${esc(p.name)}</span></a>`).join('');
 }
 async function reboot() { B = await api('/boot'); renderSide(); }
 
@@ -239,23 +284,24 @@ async function pageMix(p) {
     lead = `<div class="lead card ${v.watched ? 'seen' : ''}" data-vid="${v.vid}">
       ${thumbBox(v, 'hqdefault')}
       <div class="body"><div class="text">
-        <div class="eyebrow">Today's pick</div>
+        <div class="eyebrow">${T("Today's pick")}</div>
         ${vt(v)}
         <div class="sub">${[chanLink(v), factLine(v)].filter(Boolean).join(' &middot; ')}</div>
         ${badges(v)}
         <div class="actions">
-          <button class="pill solid" data-act="watch">${I.play} Watch</button>
+          <button class="pill solid" data-act="watch">${I.play} ${T('Watch')}</button>
           ${laterPill(v)}
-          <button class="pill ${v.watched ? 'on' : ''}" data-act="seen" title="${seenTitle(v.watched)}">${I.check}<span class="lbl">${seenLabel(v.watched)}</span></button>
-          <button class="pill" data-act="list">${I.save} Save</button>
+          <button class="pill ${v.watched ? 'on' : ''}" data-act="seen" title="${esc(seenTitle(v.watched))}">${I.check}<span class="lbl">${seenLabel(v.watched)}</span></button>
+          <button class="pill" data-act="list">${I.save} ${T('Save')}</button>
         </div>
       </div>${kebab}</div></div>`;
   }
   const body = lead + (d.items.length ? grid(d.items) : '');
   main(filterBar('#/', {}, f, `<span class="muted">${esc(tallyText(d.today))}</span>
-      <button class="pill" data-act="reshuffle" title="Deal different suggestions for today">${I.refresh} Different suggestions</button>`, '<h2>Home</h2>')
-    + (body ? body + '<div class="endnote"><p>That is everything for today.</p></div>'
-      : '<p class="empty">Nothing matches these filters. Try removing one.</p>'));
+      <button class="pill" data-act="reshuffle" title="${esc(t('Deal different suggestions for today'))}">${I.refresh} ${T('Different suggestions')}</button>`, `<h2>${T('Home')}</h2>`)
+    + (body ? body + `<div class="endnote"><p>${T('That is everything for today.')}</p></div>`
+      : `<p class="empty">${f.len ? T('Nothing matches these filters. Try removing one.')
+        : T('Nothing here yet. Follow a few channels or make a playlist, and Home fills up.')}</p>`));
 }
 
 // One listing page for two addresses: #/browse (a search of your own videos, or all of them) and #/channel/<name>.
@@ -272,22 +318,22 @@ async function pageBrowse(p, o = {}) {
     pageTitle = channel;
     head = `<div class="avatar big">${initial(channel)}</div><h2>${esc(channel)}</h2>
       ${followBtn(channel, c.followed, c.cid)}${c.followed ? quietBtn(channel, c.quiet, true) : ''}
-      <a class="pill" href="${c.cid ? `https://www.youtube.com/channel/${esc(c.cid)}` : `https://www.youtube.com/results?search_query=${enc(channel)}`}" target="_blank" rel="noopener">${I.out} On YouTube</a>`;
-    if (c.why) after = `<p class="why">Suggested: ${esc(c.why)}.</p>`;
+      <a class="pill" href="${c.cid ? `https://www.youtube.com/channel/${esc(c.cid)}` : `https://www.youtube.com/results?search_query=${enc(channel)}`}" target="_blank" rel="noopener">${I.out} ${T('On YouTube')}</a>`;
+    if (c.why) after = `<p class="why">${T('Suggested: {why}.', { why: c.why })}</p>`;
   } else {
-    pageTitle = q || 'Your videos';
-    head = `<h2>${q ? `Results for &ldquo;${esc(d.corrected || q)}&rdquo;` : 'Your videos'}</h2>`;
+    pageTitle = q || t('Your videos');
+    head = `<h2>${q ? T('Results for “{q}”', { q: d.corrected || q }) : T('Your videos')}</h2>`;
   }
   const to = n => href(base, { q, ...f, page: n });
-  const pager = d.pages > 1 ? `<div class="pager">${page > 1 ? `<a class="pill" href="${to(page - 1)}">Previous</a>` : ''}
-      <span>Page ${d.page} of ${d.pages}</span>${page < d.pages ? `<a class="pill" href="${to(page + 1)}">Next</a>` : ''}</div>` : '';
-  h += filterBar(base, { q }, f, `<span class="muted">${d.total.toLocaleString()} video${d.total === 1 ? '' : 's'}</span>`, head) + after
-    + (d.corrected ? `<p class="note">Nothing matches &ldquo;${esc(q)}&rdquo;, so these are the results for &ldquo;${esc(d.corrected)}&rdquo;.</p>` : '')
-    + (q && !d.items.length ? '<p class="empty">Nothing among your own videos matches that.</p>'
-      : channel && !d.items.length ? `<p class="empty">No videos of this channel here yet.${d.channel.followed ? ' Its uploads arrive with the next check (Following &rarr; Check for new uploads).' : ''}</p>`
+  const pager = d.pages > 1 ? `<div class="pager">${page > 1 ? `<a class="pill" href="${to(page - 1)}">${T('Previous')}</a>` : ''}
+      <span>${T('Page {page} of {pages}', { page: d.page, pages: d.pages })}</span>${page < d.pages ? `<a class="pill" href="${to(page + 1)}">${T('Next')}</a>` : ''}</div>` : '';
+  h += filterBar(base, { q }, f, `<span class="muted">${Tn(d.total, '{n} video', '{n} videos', { n: d.total.toLocaleString(LOC) })}</span>`, head) + after
+    + (d.corrected ? `<p class="note">${T('Nothing matches “{q}”, so these are the results for “{fixed}”.', { q, fixed: d.corrected })}</p>` : '')
+    + (q && !d.items.length ? `<p class="empty">${T('Nothing among your own videos matches that.')}</p>`
+      : channel && !d.items.length ? `<p class="empty">${d.channel.followed ? T('No videos of this channel here yet. Its uploads arrive with the next check (Following → Check for new uploads).') : T('No videos of this channel here yet.')}</p>`
       : grid(d.items)) + pager;
   const yts = q && page === 1 && B.has_key;   // general YouTube results under the first page of a search
-  if (yts) h += '<section id="ytres" class="ytres"><h3>From YouTube</h3><p class="empty">Searching YouTube…</p></section>';
+  if (yts) h += `<section id="ytres" class="ytres"><h3>${T('From YouTube')}</h3><p class="empty">${T('Searching YouTube…')}</p></section>`;
   main(h);
   if (yts) ytResults(q, f.len);
 }
@@ -298,13 +344,13 @@ async function ytResults(q, len) {
   try {
     const d = await api('/ytsearch?' + qs({ q, len }));
     if (location.hash !== at) return;
-    h = d.items.length ? `<div class="grid">${d.items.map(card).join('')}</div>` : '<p class="empty">YouTube has nothing more for this search.</p>';
+    h = d.items.length ? `<div class="grid">${d.items.map(card).join('')}</div>` : `<p class="empty">${T('YouTube has nothing more for this search.')}</p>`;
   } catch (e) {
     h = `<p class="note err">${esc(e.message)}</p>`;
   }
   const el = $('#ytres');
   if (location.hash !== at || !el) return;
-  el.innerHTML = '<h3>From YouTube</h3>' + h;
+  el.innerHTML = `<h3>${T('From YouTube')}</h3>` + h;
   dearrow();
 }
 
@@ -314,7 +360,7 @@ async function pageVideo(vid, autoplay, pl) {
   CARDS[v.vid] = v;
   pageTitle = ttl(v);
   let h = `<div class="watch"><div class="primary ${v.watched ? 'seen' : ''}" data-vid="${v.vid}">
-    <div id="player" class="player"><a class="poster" href="${vhref(v, true)}" data-act="play" aria-label="Play video">
+    <div id="player" class="player"><a class="poster" href="${vhref(v, true)}" data-act="play" aria-label="${esc(t('Play video'))}">
       ${timg(v, 'hqdefault', false)}<span class="play">${I.play}</span>${v.dur ? `<span class="dur">${fmtDur(v.dur)}</span>` : ''}</a></div>
     <h1 data-tt title="${esc(tip(v))}">${esc(ttl(v))}</h1>
     <div class="owner">
@@ -322,22 +368,22 @@ async function pageVideo(vid, autoplay, pl) {
         <a href="#/channel/${enc(v.channel)}"><b>${esc(v.channel)}</b></a>
         ${followBtn(v.channel, v.followed, v.cid)}</div>
       <div class="actions">
-        <span class="rate"><button class="pill ${v.rating > 0 ? 'on' : ''}" data-act="like" title="I like this: recommend more like it">${I.like} Like</button><button
-          class="pill ${v.rating < 0 ? 'on' : ''}" data-act="dislike" title="Not for me: recommend fewer like it" aria-label="Dislike">${I.dislike}</button></span>
-        <button class="pill ${v.watched ? 'on' : ''}" data-act="seen" title="${seenTitle(v.watched)}">${I.check}<span class="lbl">${seenLabel(v.watched)}</span></button>
+        <span class="rate"><button class="pill ${v.rating > 0 ? 'on' : ''}" data-act="like" title="${esc(t('I like this: recommend more like it'))}">${I.like} ${T('Like')}</button><button
+          class="pill ${v.rating < 0 ? 'on' : ''}" data-act="dislike" title="${esc(t('Not for me: recommend fewer like it'))}" aria-label="${esc(t('Dislike'))}">${I.dislike}</button></span>
+        <button class="pill ${v.watched ? 'on' : ''}" data-act="seen" title="${esc(seenTitle(v.watched))}">${I.check}<span class="lbl">${seenLabel(v.watched)}</span></button>
         ${laterPill(v)}
-        <button class="pill" data-act="list">${I.save} Save</button>
+        <button class="pill" data-act="list">${I.save} ${T('Save')}</button>
         ${dlPill(v)}
-        <button class="pill" data-act="hide" title="Hide this video forever">${I.hide} Hide</button>
+        <button class="pill" data-act="hide" title="${esc(t('Hide this video forever'))}">${I.hide} ${T('Hide')}</button>
         <a class="pill" href="${esc(v.url)}" target="_blank" rel="noopener">${I.out} YouTube</a>
       </div>
     </div>`;
   h += `<div class="desc">${factLine(v) ? `<div class="top-line">${factLine(v)}</div>` : ''}
-      ${v.suggested ? `<p class="why" style="margin:0">From a channel you might like: ${esc(v.suggested)}.</p>` : ''}
+      ${v.suggested ? `<p class="why" style="margin:0">${T('From a channel you might like: {why}.', { why: v.suggested })}</p>` : ''}
       ${v.desc ? `<div class="ytdesc ${descLong(v.desc) ? 'clamp' : ''}">${descHtml(v.desc)}</div>
-        ${descLong(v.desc) ? '<button class="link" data-act="moredesc">Show more</button>' : ''}` : ''}</div>`;
+        ${descLong(v.desc) ? `<button class="link" data-act="moredesc">${T('Show more')}</button>` : ''}` : ''}</div>`;
   h += '</div>';
-  if (v.related.length) h += `<div class="secondary"><h3>More from ${esc(v.channel)}</h3>${v.related.map(compact).join('')}</div>`;
+  if (v.related.length) h += `<div class="secondary"><h3>${T('More from {channel}', { channel: v.channel })}</h3>${v.related.map(compact).join('')}</div>`;
   main(h + '</div>');
   if (autoplay) startPlayer(v.vid);
 }
@@ -361,7 +407,9 @@ function descHtml(text) {
 // the position (to resume, and for "Continue watching") and the seconds actually played (today's tally, Review).
 
 const INTENT_TTL = 3 * 3600e3;      // a sitting: the answer is remembered this long
-const INTENT_TEXT = { learn: 'to learn something', unwind: 'to unwind', one: 'for one video' };
+// what the stop screen says back, and how the Review page counts it (keys of the dictionary)
+const INTENT_CAME = { learn: 'You came to learn something', unwind: 'You came to unwind', one: 'You came for one video' };
+const INTENT_TIMES = { learn: '{n}× to learn something', unwind: '{n}× to unwind', one: '{n}× for one video' };
 function getIntent() {
   try { const i = JSON.parse(localStorage.getItem('pt-intent')); return i && Date.now() - i.ts < INTENT_TTL ? i : null; } catch { return null; }
 }
@@ -371,13 +419,13 @@ function setIntent(kind, vid) {
 // Shown in place of the player before it starts: the first time in a sitting, and when "just this video" is over.
 function intentGate(box, again) {
   box.innerHTML = again
-    ? `<div class="gate"><h3>You came for one video.</h3><p>Play this one too?</p><div class="actions">
-        <button class="pill" data-act="intent" data-kind="one">Yes, this one too</button>
-        <a class="pill solid" href="#/done">No, I'm done</a></div></div>`
-    : `<div class="gate"><h3>What are you here for?</h3><div class="actions">
-        <button class="pill" data-act="intent" data-kind="learn">Learn something</button>
-        <button class="pill" data-act="intent" data-kind="unwind">Unwind</button>
-        <button class="pill" data-act="intent" data-kind="one">Just this video</button></div></div>`;
+    ? `<div class="gate"><h3>${T('You came for one video.')}</h3><p>${T('Play this one too?')}</p><div class="actions">
+        <button class="pill" data-act="intent" data-kind="one">${T('Yes, this one too')}</button>
+        <a class="pill solid" href="#/done">${T("No, I'm done")}</a></div></div>`
+    : `<div class="gate"><h3>${T('What are you here for?')}</h3><div class="actions">
+        <button class="pill" data-act="intent" data-kind="learn">${T('Learn something')}</button>
+        <button class="pill" data-act="intent" data-kind="unwind">${T('Unwind')}</button>
+        <button class="pill" data-act="intent" data-kind="one">${T('Just this video')}</button></div></div>`;
 }
 
 // Two ways to play, behind one small interface (time, dur, playing, seek, play, pause, destroy; the two web ones
@@ -394,7 +442,7 @@ function loadYT() {
     window.onYouTubeIframeAPIReady = () => res(window.YT);
     const s = document.createElement('script');
     s.src = 'https://www.youtube.com/iframe_api';
-    s.onerror = () => { ytApi = null; rej(new Error('could not load the YouTube player')); };
+    s.onerror = () => { ytApi = null; rej(new Error(t('could not load the YouTube player'))); };
     document.head.appendChild(s);
   });
   return ytApi;
@@ -413,16 +461,16 @@ function stopScreen(vid, today) {
   delete box.dataset.on;
   v.resume = 0;                     // Replay starts from the beginning
   const one = it && it.kind === 'one';
-  const line = [tallyText(today), it ? 'You came ' + INTENT_TEXT[it.kind] : ''].filter(Boolean).join(' &middot; ');
+  const line = [esc(tallyText(today)), it ? T(INTENT_CAME[it.kind]) : ''].filter(Boolean).join(' &middot; ');
   box.innerHTML = `<div class="gate">
-    <h3>Finished.</h3>${line ? `<p>${line}</p>` : ''}
-    <p class="ask">Was it worth your time?</p>
-    <div class="actions"><button class="pill ${v.rating > 0 ? 'on' : ''}" data-act="like">${I.like} Worth it</button>
-      <button class="pill ${v.rating < 0 ? 'on' : ''}" data-act="dislike">${I.dislike} Not really</button></div>
-    ${v.next_in && !one ? `<p>Next in ${esc(v.next_in.playlist)}: <a href="${vhref({ vid: v.next_in.vid, pl: v.next_in.pid })}">${esc(v.next_in.title)}</a></p>` : ''}
-    <div class="actions"><a class="pill solid" href="#/done">Done for now</a><a class="pill" href="#/">Back to home</a>
-      ${!one && $('.watch .secondary') ? `<button class="pill" data-act="showrel">More from ${esc(v.channel)}</button>` : ''}
-      <button class="pill" data-act="play">${I.refresh} Replay</button></div></div>`;
+    <h3>${T('Finished.')}</h3>${line ? `<p>${line}</p>` : ''}
+    <p class="ask">${T('Was it worth your time?')}</p>
+    <div class="actions"><button class="pill ${v.rating > 0 ? 'on' : ''}" data-act="like">${I.like} ${T('Worth it')}</button>
+      <button class="pill ${v.rating < 0 ? 'on' : ''}" data-act="dislike">${I.dislike} ${T('Not really')}</button></div>
+    ${v.next_in && !one ? `<p>${T('Next in {playlist}: {video}', { playlist: v.next_in.playlist, video: H(`<a href="${vhref({ vid: v.next_in.vid, pl: v.next_in.pid })}">${esc(v.next_in.title)}</a>`) })}</p>` : ''}
+    <div class="actions"><a class="pill solid" href="#/done">${T('Done for now')}</a><a class="pill" href="#/">${T('Back to home')}</a>
+      ${!one && $('.watch .secondary') ? `<button class="pill" data-act="showrel">${T('More from {channel}', { channel: v.channel })}</button>` : ''}
+      <button class="pill" data-act="play">${I.refresh} ${T('Replay')}</button></div></div>`;
 }
 
 // The language a video is spoken in, as far as the script of its title tells (the app knows nothing better).
@@ -443,7 +491,7 @@ function ytBackend(vid, start, on) {
     // what the user wants: while the video starts the player is made to follow the setting, after that a change
     // is the user's own and the setting follows. Either way the track is the video's own language, untranslated.
     let want = !!B.settings.captions, cur = null, last = null, startedAt = 0, fixes = 0, busy = false;
-    const lang = titleLang((CARDS[vid] || {}).title || '');
+    const lang = titleLang((CARDS[vid] || {}).title || '') || (PT.lang !== 'en' ? PT.lang : '');   // (a profile's videos are in its language)
     const opt = (name, to) => { try { return to === undefined ? p.getOption('captions', name) : p.setOption('captions', name, to); } catch { return null; } };
     // (settled a moment later: a change of track is reported as off, then on)
     let settle = null, look = null;
@@ -491,7 +539,8 @@ function ytBackend(vid, start, on) {
       host: 'https://www.youtube.com', videoId: vid, width: '100%', height: '100%',
       // controls=0: the app draws its own bar (playerControls), which also keeps YouTube's "More videos" shelf away.
       // YouTube's keys stay on: while the frame has the keyboard (see `focus`) they are the player's keys.
-      playerVars: { autoplay: 1, rel: 0, playsinline: 1, controls: 0, fs: 0, iv_load_policy: 3, start: Math.floor(start) },
+      playerVars: { autoplay: 1, rel: 0, playsinline: 1, controls: 0, fs: 0, iv_load_policy: 3, start: Math.floor(start),
+        ...(PT.lang !== 'en' ? { hl: PT.lang, cc_lang_pref: PT.lang } : {}) },   // a language profile: YouTube's bits in it too
       events: {
         onReady: () => {
           if (B.speed !== 1) p.setPlaybackRate(B.speed);
@@ -526,7 +575,7 @@ function ytBackend(vid, start, on) {
           on.tick();
           if (e.data === YT.PlayerState.ENDED) on.ended();
         },
-        onError: () => on.error("YouTube won't play this one here (the uploader may have turned off embedding, it is gone, or YouTube wants a sign-in to prove you're not a bot)."),
+        onError: () => on.error(t("YouTube won't play this one here (the uploader may have turned off embedding, it is gone, or YouTube wants a sign-in to prove you're not a bot).")),
       },
     });
     p.addEventListener('captionschanged', e => seen(e && e.data));
@@ -600,16 +649,16 @@ async function startPlayer(vid) {
       const native = player && player.native;
       stopPlayer();
       delete box.dataset.on;
-      if (native) { v.noNative = true; toast("This phone's player couldn't open it; trying another way."); return startPlayer(vid); }
+      if (native) { v.noNative = true; toast(t("This phone's player couldn't open it; trying another way.")); return startPlayer(vid); }
       if (watch) watch.classList.remove('playing');   // nothing plays: the related list comes back
-      box.innerHTML = `<div class="msg"><p>${esc(why)} <a href="https://www.youtube.com/watch?v=${vid}" target="_blank" rel="noopener">Open it on YouTube instead.</a></p></div>`;
+      box.innerHTML = `<div class="msg"><p>${esc(why)}${SP}<a href="https://www.youtube.com/watch?v=${vid}" target="_blank" rel="noopener">${T('Open it on YouTube instead.')}</a></p></div>`;
     },
   };
   const make = NATIVE && !v.noNative ? nativeBackend : ytBackend;
   let p;
   try { p = await make(vid, start, on); } catch (e) {
     if (e.message === 'gone') return;
-    return on.error(make === ytBackend ? 'Sorry, ' + e.message + '.' : e.message);
+    return on.error(make === ytBackend ? t('Sorry, {why}.', { why: e.message }) : e.message);
   }
   if (!box.isConnected || box.dataset.on !== '1') { p.destroy(); return; }   // navigated away meanwhile
   player = p;
@@ -629,17 +678,17 @@ addEventListener('pagehide', () => { if (flushProgress) flushProgress(); dlFlush
 // hides while the video plays and the mouse is still. Returns what the keyboard and SponsorBlock need.
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const clock = s => fmtDur(Math.floor(s)) || '0:00';
-const rateText = r => r === 1 ? 'Normal' : r + '×';
+const rateText = r => r === 1 ? t('Normal') : r + '×';
 function playerControls(box, p) {
   box.insertAdjacentHTML('beforeend', `<div class="pbar">
     <div class="pseek"><div class="ptrack"><i class="pbuf"></i><i class="pfill"></i><span class="psegs"></span></div><i class="pknob"></i><span class="ptip" hidden></span></div>
     <div class="prow">
       <button class="pbtn" data-pc="play"></button>
       <button class="pbtn" data-pc="mute"></button>
-      <input class="pvol" type="range" min="0" max="100" step="5" aria-label="Volume">
+      <input class="pvol" type="range" min="0" max="100" step="5" aria-label="${esc(t('Volume'))}">
       <span class="ptime"></span><span class="pgrow"></span>
-      ${p.captions ? `<button class="pbtn" data-pc="cc" title="Captions (c)" aria-label="Captions">${I.cc}</button>` : ''}
-      <button class="pbtn prate" data-pc="rate" title="Speed (&lt; &gt;)" aria-label="Speed"></button>
+      ${p.captions ? `<button class="pbtn" data-pc="cc" title="${esc(t('Captions'))} (c)" aria-label="${esc(t('Captions'))}">${I.cc}</button>` : ''}
+      <button class="pbtn prate" data-pc="rate" title="${esc(t('Speed'))} (&lt; &gt;)" aria-label="${esc(t('Speed'))}"></button>
       <button class="pbtn" data-pc="fs"></button>
     </div><div class="pmenu" hidden></div></div>`);
   const bar = $('.pbar', box), seek = $('.pseek', bar), tip = $('.ptip', bar), menu = $('.pmenu', bar), vol = $('.pvol', bar);
@@ -651,19 +700,19 @@ function playerControls(box, p) {
   const set = (key, val, fn) => { if (last[key] !== val) { last[key] = val; fn(val); } };
   const update = () => {
     if (player !== p) return;
-    const d = dur(), t = drag !== null ? drag * d : p.time(), playing = p.playing();
-    const f = d ? Math.min(1, t / d) : 0;
+    const d = dur(), at = drag !== null ? drag * d : p.time(), playing = p.playing();
+    const f = d ? Math.min(1, at / d) : 0;
     set('f', f.toFixed(4), () => { $('.pfill', bar).style.width = f * 100 + '%'; $('.pknob', bar).style.left = f * 100 + '%'; });
     if (p.loaded) set('b', (p.loaded() || 0).toFixed(3), b => { $('.pbuf', bar).style.width = b * 100 + '%'; });
-    set('t', clock(t) + ' / ' + clock(d), x => { $('.ptime', bar).textContent = x; });
-    set('play', playing, x => { const b = btn('play'); b.innerHTML = x ? I.pause : I.play; b.title = (x ? 'Pause' : 'Play') + ' (k)'; b.setAttribute('aria-label', x ? 'Pause' : 'Play'); });
+    set('t', clock(at) + ' / ' + clock(d), x => { $('.ptime', bar).textContent = x; });
+    set('play', playing, x => { const b = btn('play'), l = x ? t('Pause') : t('Play'); b.innerHTML = x ? I.pause : I.play; b.title = l + ' (k)'; b.setAttribute('aria-label', l); });
     const m = p.muted() || p.vol() === 0;
-    set('m', m, x => { const b = btn('mute'); b.innerHTML = x ? I.volOff : I.vol; b.title = (x ? 'Unmute' : 'Mute') + ' (m)'; b.setAttribute('aria-label', x ? 'Unmute' : 'Mute'); });
+    set('m', m, x => { const b = btn('mute'), l = x ? t('Unmute') : t('Mute'); b.innerHTML = x ? I.volOff : I.vol; b.title = l + ' (m)'; b.setAttribute('aria-label', l); });
     if (document.activeElement !== vol) set('v', m ? 0 : Math.round(p.vol() * 100), x => { vol.value = x; });
     set('r', p.rate(), x => { btn('rate').textContent = x === 1 ? '1×' : x + '×'; });
     if (p.captions) set('cc', p.captions(), x => { btn('cc').classList.toggle('on', x); box.classList.toggle('cc', x); });
     const full = document.fullscreenElement === box;
-    set('fs', full, x => { const b = btn('fs'); b.innerHTML = x ? I.fsExit : I.fs; b.title = (x ? 'Exit fullscreen' : 'Fullscreen') + ' (f)'; b.setAttribute('aria-label', x ? 'Exit fullscreen' : 'Fullscreen'); });
+    set('fs', full, x => { const b = btn('fs'), l = x ? t('Exit fullscreen') : t('Fullscreen'); b.innerHTML = x ? I.fsExit : I.fs; b.title = l + ' (f)'; b.setAttribute('aria-label', l); });
     if (!playing) wake(true);
     if (d && segs.length && !drawn) {
       drawn = true;
@@ -689,7 +738,7 @@ function playerControls(box, p) {
     const want = !p.captions();
     saveCaptions(want);
     const on = await p.captions(want);
-    if (want && !on) toast('No captions for this video');
+    if (want && !on) toast(t('No captions for this video'));
     update();
   };
   const closeMenu = () => { menu.hidden = true; };
@@ -787,7 +836,7 @@ function playerControls(box, p) {
     mute: () => btn('mute').click(),
     rateBy: dir => {
       const rs = rates(), i = rs.indexOf(p.rate()), r = rs[Math.max(0, Math.min(rs.length - 1, (i < 0 ? rs.indexOf(1) : i) + dir))];
-      setRate(r); wake(); toast('Speed: ' + rateText(r));
+      setRate(r); wake(); toast(t('Speed: {rate}', { rate: rateText(r) }));
     },
   };
 }
@@ -803,17 +852,17 @@ async function sponsorWatch(vid, p, ctl) {
   ctl.marks(segs);
   const tick = () => {
     if (player !== p) return clearInterval(sbTimer);
-    const t = p.time();
-    const g = segs.find(x => t >= x.s && t < x.e - 0.5);
+    const at = p.time();
+    const g = segs.find(x => at >= x.s && at < x.e - 0.5);
     if (g && g.act === 'skip' && !g.done) {
       g.done = true;
       p.seek(g.e);
-      return toast(`Skipped: ${g.name}`, () => { if (player === p) p.seek(g.s); });
+      return toast(t('Skipped: {what}', { what: g.name }), () => { if (player === p) p.seek(g.s); });
     }
     const want = g && g.act === 'ask' ? g : null;
     if (ask && (ask.dataset.s || '') !== String(want ? want.s : '')) {
       ask.dataset.s = want ? want.s : '';
-      ask.innerHTML = want ? `<button class="pill" data-act="sbskip" data-t="${want.e}">Skip ${esc(want.name.toLowerCase())} &rsaquo;</button>` : '';
+      ask.innerHTML = want ? `<button class="pill" data-act="sbskip" data-t="${want.e}">${T('Skip {what} ›', { what: want.name.toLowerCase() })}</button>` : '';
     }
   };
   sbTimer = setInterval(tick, 400);
@@ -851,9 +900,9 @@ function dlPill(v) {
   dlMark(v);
   const j = DLJOBS[v.vid];
   let h;
-  if (v.dl) h = `<button class="pill on" data-act="dlrm" title="Remove the download">${I.dl}<span class="lbl">Downloaded</span></button>`;
-  else if (j && j.state !== 'error') h = `<button class="pill" data-act="dlstop" title="Stop the download">${I.dl}<span class="lbl">${j.state === 'running' ? `Downloading ${Math.round(j.frac * 100)}%` : 'Waiting to download'}</span></button>`;
-  else h = `<button class="pill" data-act="dl" title="${j ? esc('The last try failed: ' + j.error) : 'Save it to watch offline'}">${I.dl}<span class="lbl">${j ? 'Try the download again' : 'Download'}</span></button>`;
+  if (v.dl) h = `<button class="pill on" data-act="dlrm" title="${esc(t('Remove the download'))}">${I.dl}<span class="lbl">${T('Downloaded')}</span></button>`;
+  else if (j && j.state !== 'error') h = `<button class="pill" data-act="dlstop" title="${esc(t('Stop the download'))}">${I.dl}<span class="lbl">${j.state === 'running' ? T('Downloading {pct}%', { pct: Math.round(j.frac * 100) }) : T('Waiting to download')}</span></button>`;
+  else h = `<button class="pill" data-act="dl" title="${esc(j ? t('The last try failed: {why}', { why: j.error }) : t('Save it to watch offline'))}">${I.dl}<span class="lbl">${j ? T('Try the download again') : T('Download')}</span></button>`;
   return `<span class="dlp" data-dlv="${v.vid}">${h}</span>`;
 }
 const onDownloads = () => /^#\/library\/downloads/.test(location.hash);
@@ -866,7 +915,7 @@ function dlPaint() {
     $('.dlstate', row).textContent = dlState(j);
   }
 }
-const dlState = j => j.state === 'error' ? 'Failed: ' + j.error : j.state === 'running' ? `Downloading, ${Math.round(j.frac * 100)}%` : 'Waiting';
+const dlState = j => j.state === 'error' ? t('Failed: {why}', { why: j.error }) : j.state === 'running' ? t('Downloading, {pct}%', { pct: Math.round(j.frac * 100) }) : t('Waiting');
 function dlWatch() {
   if (dlPoll) return;
   dlPoll = setInterval(async () => {
@@ -877,8 +926,8 @@ function dlWatch() {
     for (const p of d.pending) DLJOBS[p.vid] = p.job;
     const finished = d.items.filter(i => before.has(i.vid));
     for (const i of finished) if (CARDS[i.vid]) CARDS[i.vid].dl = true;
-    if (finished.length === 1) toast('Downloaded: ' + ttl(finished[0]));
-    else if (finished.length) toast(`${finished.length} downloads finished`);
+    if (finished.length === 1) toast(t('Downloaded: {title}', { title: ttl(finished[0]) }));
+    else if (finished.length) toast(t('{n} downloads finished', { n: finished.length }));
     const changed = finished.length || d.pending.length !== before.size;
     if (onDownloads() && changed) renderDownloads(d); else dlPaint();
     if (!d.pending.some(p => p.job.state !== 'error')) { clearInterval(dlPoll); dlPoll = null; }
@@ -892,7 +941,7 @@ async function dlStart(vid) {
   if (r.state === 'done') { v.dl = true; } else { DLJOBS[vid] = { state: r.state, frac: 0 }; dlWatch(); }
   dlPaint();
   if (onDownloads()) return route();
-  toast(r.state === 'done' ? 'Already downloaded' : 'Downloading. It will play from the file once it is done.');
+  toast(r.state === 'done' ? t('Already downloaded') : t('Downloading. It will play from the file once it is done.'));
 }
 async function dlRemove(vid, running) {
   const v = CARDS[vid] || {};
@@ -901,14 +950,14 @@ async function dlRemove(vid, running) {
     delete DLJOBS[vid];
     dlPaint();
     if (onDownloads()) route();
-    return toast('Download stopped');
+    return toast(t('Download stopped'));
   }
   const gone = () => { DLDEL.delete(vid); NATIVE.removeDownload(vid); DLSET.delete(vid); };
   DLDEL.set(vid, setTimeout(gone, 8500));
   v.dl = false;
   dlPaint();
   document.querySelectorAll(`#dlgrid [data-vid="${vid}"]`).forEach(x => { x.hidden = true; });
-  toast('Download removed', () => {
+  toast(t('Download removed'), () => {
     clearTimeout(DLDEL.get(vid)); DLDEL.delete(vid);
     v.dl = true;
     dlPaint();
@@ -924,26 +973,29 @@ function renderDownloads(d) {
   for (const p of d.pending) DLJOBS[p.vid] = p.job;
   const total = d.items.reduce((a, i) => a + i.size, 0);
   let h = libraryHead('downloads');
-  if (d.pending.length) h += `<h3 class="sechead">Under way</h3><div class="rows" id="dlpending">${d.pending.map(v => { CARDS[v.vid] = v; return `<div class="r" data-vid="${v.vid}">
+  if (d.pending.length) h += `<h3 class="sechead">${T('Under way')}</h3><div class="rows" id="dlpending">${d.pending.map(v => { CARDS[v.vid] = v; return `<div class="r" data-vid="${v.vid}">
       <div class="name"><a href="#/v/${v.vid}"><b>${esc(ttl(v))}</b></a><div class="sub dlstate">${esc(dlState(v.job))}</div>
         <span class="progress"><i style="width:${Math.round((v.job.frac || 0) * 100)}%"></i></span></div>
-      ${v.job.state === 'error' ? '<button class="pill" data-act="dl">Try again</button><button class="pill" data-act="dlstop">Forget it</button>' : '<button class="pill" data-act="dlstop">Stop</button>'}</div>`; }).join('')}</div>`;
+      ${v.job.state === 'error' ? `<button class="pill" data-act="dl">${T('Try again')}</button><button class="pill" data-act="dlstop">${T('Forget it')}</button>` : `<button class="pill" data-act="dlstop">${T('Stop')}</button>`}</div>`; }).join('')}</div>`;
   if (d.items.length) {
-    h += `<p class="fine dlsum">${d.items.length} video${d.items.length === 1 ? '' : 's'}, ${fmtSize(total)}${d.free != null ? ` &middot; ${fmtSize(d.free)} free` : ''}. They play from the file, without a connection: when the server can't be reached, the app lists them.</p>
+    h += `<p class="fine dlsum">${Tn(d.items.length, '{n} video, {size}', '{n} videos, {size}', { size: fmtSize(total) })}${d.free != null ? ` &middot; ${T('{size} free', { size: fmtSize(d.free) })}` : ''}${T(". They play from the file, without a connection: when the server can't be reached, the app lists them.")}</p>
       <div id="dlgrid" class="grid">${d.items.map(v => card(v).replace('</div>' + kebab, `<div class="dlmeta">${[v.height ? v.height + 'p' : '', fmtSize(v.size)].filter(Boolean).join(' &middot; ')}
-        <button class="link" data-act="dlrm">Remove</button></div></div>${kebab}`)).join('')}</div>`;
+        <button class="link" data-act="dlrm">${T('Remove')}</button></div></div>${kebab}`)).join('')}</div>`;
   } else if (!d.pending.length) {
-    h += '<p class="empty">Nothing downloaded. Use Download on a video\'s page or in the three-dot menu of any card; downloaded videos play from the file, without a connection.</p>';
+    h += `<p class="empty">${T("Nothing downloaded. Use Download on a video's page or in the three-dot menu of any card; downloaded videos play from the file, without a connection.")}</p>`;
   }
   main(h);
   if (d.pending.some(p => p.job.state !== 'error')) dlWatch();
 }
 
 // Followed channels can be kept off the home page: still followed, still on Following and their own page.
-const quietTitle = q => q ? 'Kept off the home page. Click to let it back.' : 'Shown on the home page. Click to keep it off.';
+const quietTitle = q => esc(q ? t('Kept off the home page. Click to let it back.') : t('Shown on the home page. Click to keep it off.'));
 const quietBtn = (name, q, pill) => pill
-  ? `<button class="pill" data-act="quiet" data-ch="${esc(name)}" data-q="${q ? 1 : 0}" title="${quietTitle(q)}">${I.home} ${q ? 'Off Home' : 'On Home'}</button>`
+  ? `<button class="pill" data-act="quiet" data-ch="${esc(name)}" data-q="${q ? 1 : 0}" title="${quietTitle(q)}">${I.home} ${q ? T('Off Home') : T('On Home')}</button>`
   : `<button class="quiet ${q ? 'off' : ''}" data-act="quiet" data-ch="${esc(name)}" data-q="${q ? 1 : 0}" title="${quietTitle(q)}" aria-label="${quietTitle(q)}">${I.home}</button>`;
+
+// a link to Settings inside a sentence, as a T() param
+const setupLink = () => H(`<a class="link" href="#/setup">${T('Settings')}</a>`);
 
 let chanFilter = '';                // survives the re-render after an unfollow
 function applyChanFilter() {
@@ -959,33 +1011,35 @@ async function pageFollowing(tab) {
   const chans = tab === 'channels';
   const total = d.channels.length;
   if (total <= 12) chanFilter = '';   // the filter box is not drawn then
-  let h = `<div class="pagehead"><h2>Following</h2></div>
-    <div class="tabs"><a href="#/following" class="${chans ? '' : 'on'}">Videos</a><a href="#/following/channels" class="${chans ? 'on' : ''}">Channels <span class="muted">${total}</span></a>
-      <span class="grow"></span>${chans ? '' : `<button class="pill" data-act="refresh">${I.refresh} Check for new uploads</button>`}</div>`;
+  let h = `<div class="pagehead"><h2>${T('Following')}</h2></div>
+    <div class="tabs"><a href="#/following" class="${chans ? '' : 'on'}">${T('Videos')}</a><a href="#/following/channels" class="${chans ? 'on' : ''}">${T('Channels')} <span class="muted">${total}</span></a>
+      <span class="grow"></span>${chans ? '' : `<button class="pill" data-act="refresh">${I.refresh} ${T('Check for new uploads')}</button>`}</div>`;
   if (chans) {
     h += `<div class="forms">
-      ${B.has_key ? '<form id="chanurl"><input class="field" type="text" name="url" placeholder="@handle or channel URL" aria-label="Channel URL or handle"><button class="pill">Follow</button></form>' : ''}
-      <a class="pill" href="#/discover">Channels you might like</a>
+      ${B.has_key ? `<form id="chanurl"><input class="field" type="text" name="url" placeholder="${esc(t('@handle or channel URL'))}" aria-label="${esc(t('Channel URL or handle'))}"><button class="pill">${T('Follow')}</button></form>` : ''}
+      <a class="pill" href="#/discover">${T('Channels you might like')}</a>
     </div>`;
     if (total) {
       const list = [...d.channels].sort((x, y) => y.new - x.new);   // stable: alphabetical within equal counts
-      h += `<h3 class="sechead">Your channels</h3>
-        ${total > 12 ? `<input class="field" id="chanfilter" type="search" placeholder="Filter your ${total} channels" aria-label="Filter your channels" value="${esc(chanFilter)}">` : ''}
+      h += `<h3 class="sechead">${T('Your channels')}</h3>
+        ${total > 12 ? `<input class="field" id="chanfilter" type="search" placeholder="${esc(t('Filter your {n} channels', { n: total }))}" aria-label="${esc(t('Filter your channels'))}" value="${esc(chanFilter)}">` : ''}
         <div class="chlist" id="chanlist">${list.map(c => `<div class="ch" data-name="${esc(c.name.toLowerCase())}">
           <a class="name" href="#/channel/${enc(c.name)}"><b>${esc(c.name)}</b>
-            <span class="sub">${c.videos ? `${c.videos} video${c.videos === 1 ? '' : 's'}, ${c.unwatched} unwatched` : (c.checked ? 'No videos found yet' : 'Not checked yet')}</span></a>
-          ${c.new && !B.settings.calm ? `<span class="new">${c.new} new</span>` : ''}
+            <span class="sub">${c.videos ? Tn(c.videos, '{n} video, {u} unwatched', '{n} videos, {u} unwatched', { u: c.unwatched }) : (c.checked ? T('No videos found yet') : T('Not checked yet'))}</span></a>
+          ${c.new && !B.settings.calm ? `<span class="new">${T('{n} new', { n: c.new })}</span>` : ''}
           ${quietBtn(c.name, c.quiet)}
-          <button class="unf" data-follow="${esc(c.name)}" data-on="1" title="Unfollow ${esc(c.name)}" aria-label="Unfollow ${esc(c.name)}">${I.close}</button></div>`).join('')}</div>
-        <p class="empty" id="channone" hidden>No followed channel matches that.</p>`;
+          <button class="unf" data-follow="${esc(c.name)}" data-on="1" title="${esc(t('Unfollow {channel}', { channel: c.name }))}" aria-label="${esc(t('Unfollow {channel}', { channel: c.name }))}">${I.close}</button></div>`).join('')}</div>
+        <p class="empty" id="channone" hidden>${T('No followed channel matches that.')}</p>`;
     } else {
-      h += `<p class="empty">You are not following anyone yet. ${B.has_key ? 'Follow one by its @handle above, use' : 'Use'} the Follow button on any video, or bring your YouTube subscriptions in from <a class="link" href="#/setup">Settings</a>.</p>`;
+      h += `<p class="empty">${T(B.has_key ? 'You are not following anyone yet. Follow one by its @handle above, use the Follow button on any video, or bring your YouTube subscriptions in from {settings}.'
+        : 'You are not following anyone yet. Use the Follow button on any video, or bring your YouTube subscriptions in from {settings}.', { settings: setupLink() })}</p>`;
     }
   } else {
     if (d.uploads.length) h += grid(d.uploads);
     else h += total
-      ? '<p class="empty">Nothing new and unwatched from the channels you follow right now.</p>'
-      : '<p class="empty">You are not following anyone yet. Add channels on the <a class="link" href="#/following/channels">Channels</a> tab, use the Follow button on any video, or bring your YouTube subscriptions in from <a class="link" href="#/setup">Settings</a>.</p>';
+      ? `<p class="empty">${T('Nothing new and unwatched from the channels you follow right now.')}</p>`
+      : `<p class="empty">${T('You are not following anyone yet. Add channels on the {channels} tab, use the Follow button on any video, or bring your YouTube subscriptions in from {settings}.',
+        { channels: H(`<a class="link" href="#/following/channels">${T('Channels')}</a>`), settings: setupLink() })}</p>`;
   }
   main(h);
   if (chans) applyChanFilter();
@@ -993,19 +1047,19 @@ async function pageFollowing(tab) {
 
 async function pagePlaylists() {
   const d = await pg('/playlists');
-  let h = `<div class="pagehead"><h2>Playlists</h2></div>
+  let h = `<div class="pagehead"><h2>${T('Playlists')}</h2></div>
     <div class="forms">
-      <form id="plnew"><input class="field" type="text" name="name" placeholder="New playlist name" aria-label="New playlist name"><button class="pill">Create</button></form>
-      ${B.has_key ? `<form id="plimport"><input class="field" type="text" name="url" placeholder="YouTube playlist or channel URL" aria-label="YouTube playlist URL, or a channel URL or @handle to pick from its playlists" title="A playlist URL imports that playlist. A channel URL or @handle lists the channel's public playlists to pick from."><button class="pill">Import</button></form>` : ''}
+      <form id="plnew"><input class="field" type="text" name="name" placeholder="${esc(t('New playlist name'))}" aria-label="${esc(t('New playlist name'))}"><button class="pill">${T('Create')}</button></form>
+      ${B.has_key ? `<form id="plimport"><input class="field" type="text" name="url" placeholder="${esc(t('YouTube playlist or channel URL'))}" aria-label="${esc(t('YouTube playlist URL, or a channel URL or @handle to pick from its playlists'))}" title="${esc(t("A playlist URL imports that playlist. A channel URL or @handle lists the channel's public playlists to pick from."))}"><button class="pill">${T('Import')}</button></form>` : ''}
     </div><div id="plresults"></div>`;
   if (d.items.length) {
     h += `<div class="pgrid">${d.items.map(p => `<a class="plcard" href="#/playlist/${p.id}" ${p.next ? `data-vid="${(CARDS[p.next.vid] = p.next).vid}"` : ''}>
-      <div class="thumb ${p.next ? '' : 'blank'}">${p.next ? timg(p.next) : I.list}<span class="plcount">${p.done}/${p.total} watched</span></div>
+      <div class="thumb ${p.next ? '' : 'blank'}">${p.next ? timg(p.next) : I.list}<span class="plcount">${T('{done}/{total} watched', { done: p.done, total: p.total })}</span></div>
       <div class="progress"><i style="width:${p.total ? 100 * p.done / p.total : 0}%"></i></div>
       <div class="vt">${esc(p.name)}</div>
-      <div class="sub">${p.next ? 'Up next: ' + esc(ttl(p.next)) : (p.total ? 'All done' : p.pending ? 'Waiting for video details' : 'Empty: use Save on any video')}${p.yt_id ? ' &middot; imported' : ''}</div></a>`).join('')}</div>`;
+      <div class="sub">${p.next ? T('Up next: {title}', { title: ttl(p.next) }) : (p.total ? T('All done') : p.pending ? T('Waiting for video details') : T('Empty: use Save on any video'))}${p.yt_id ? ' &middot; ' + T('imported') : ''}</div></a>`).join('')}</div>`;
   } else {
-    h += '<p class="empty">No playlists yet. Create one here and use Save on any video, or bring your YouTube playlists in from <a class="link" href="#/setup">Settings</a>.</p>';
+    h += `<p class="empty">${T('No playlists yet. Create one here and use Save on any video, or bring your YouTube playlists in from {settings}.', { settings: setupLink() })}</p>`;
   }
   main(h);
 }
@@ -1013,34 +1067,35 @@ async function pagePlaylists() {
 async function pagePlaylist(id) {
   const p = await pg('/playlists/' + id);
   pageTitle = p.name;
-  let h = `<div class="pagehead headrow"><div><h2>${esc(p.name)}</h2><p class="sub">${p.done} of ${p.items.length} watched</p></div>
+  let h = `<div class="pagehead headrow"><div><h2>${esc(p.name)}</h2><p class="sub">${T('{done} of {total} watched', { done: p.done, total: p.items.length })}</p></div>
     <span class="progress"><i style="width:${p.items.length ? 100 * p.done / p.items.length : 0}%"></i></span><span style="flex:1"></span>
-    ${p.next && p.items.length > 12 ? `<button class="pill" data-act="jumpnext">${I.down} Up next</button>` : ''}
-    ${p.yt_id ? `${B.has_key ? `<button class="pill" data-act="plsync" data-id="${p.id}" title="Add what is new on YouTube, drop what was removed there; your own changes here are kept">${I.refresh} Sync with YouTube</button>` : ''}
-      <a class="pill" href="https://www.youtube.com/playlist?list=${esc(p.yt_id)}" target="_blank" rel="noopener">${I.out} On YouTube</a>` : ''}
-    <button class="pill ${p.pin ? 'on' : ''}" data-act="plpin" data-id="${p.id}" data-q="${p.pin ? 1 : 0}" data-name="${esc(p.name)}" title="${p.pin ? 'Its next video is on the home page every day. Click to unpin.' : 'Show its next video on the home page every day'}">${I.pin} ${p.pin ? 'Pinned to Home' : 'Pin to Home'}</button>
-    <button class="pill" data-act="plquiet" data-id="${p.id}" data-q="${p.quiet ? 1 : 0}" data-name="${esc(p.name)}" title="${p.quiet ? 'Kept off the home page. Click to let it back.' : 'Its next video is shown on the home page. Click to keep it off.'}">${I.home} ${p.quiet ? 'Off Home' : 'On Home'}</button>
-    <button class="pill danger" data-act="delpl" data-id="${p.id}">${I.trash} Delete playlist</button></div>`;
-  if (p.pending) h += `<p class="note">${p.pending} video${p.pending === 1 ? ' is' : 's are'} not shown: imported without a YouTube API key, so there are no titles for them yet. ${B.has_key
-    ? `<button class="pill" data-act="plsync" data-id="${p.id}">${I.refresh} Fetch details</button>` : 'See <a href="#/setup">Settings</a>.'}</p>`;
-  if (!p.items.length) h += '<p class="empty">Empty. Use Save on any video to add it here.</p>';
+    ${p.next && p.items.length > 12 ? `<button class="pill" data-act="jumpnext">${I.down} ${T('Up next')}</button>` : ''}
+    ${p.yt_id ? `${B.has_key ? `<button class="pill" data-act="plsync" data-id="${p.id}" title="${esc(t('Add what is new on YouTube, drop what was removed there; your own changes here are kept'))}">${I.refresh} ${T('Sync with YouTube')}</button>` : ''}
+      <a class="pill" href="https://www.youtube.com/playlist?list=${esc(p.yt_id)}" target="_blank" rel="noopener">${I.out} ${T('On YouTube')}</a>` : ''}
+    <button class="pill ${p.pin ? 'on' : ''}" data-act="plpin" data-id="${p.id}" data-q="${p.pin ? 1 : 0}" data-name="${esc(p.name)}" title="${esc(p.pin ? t('Its next video is on the home page every day. Click to unpin.') : t('Show its next video on the home page every day'))}">${I.pin} ${p.pin ? T('Pinned to Home') : T('Pin to Home')}</button>
+    <button class="pill" data-act="plquiet" data-id="${p.id}" data-q="${p.quiet ? 1 : 0}" data-name="${esc(p.name)}" title="${esc(p.quiet ? t('Kept off the home page. Click to let it back.') : t('Its next video is shown on the home page. Click to keep it off.'))}">${I.home} ${p.quiet ? T('Off Home') : T('On Home')}</button>
+    <button class="pill danger" data-act="delpl" data-id="${p.id}">${I.trash} ${T('Delete playlist')}</button></div>`;
+  if (p.pending) h += `<p class="note">${Tn(p.pending, '{n} video is not shown: imported without a YouTube API key, so there are no titles for them yet.',
+    '{n} videos are not shown: imported without a YouTube API key, so there are no titles for them yet.')}${SP}${B.has_key
+    ? `<button class="pill" data-act="plsync" data-id="${p.id}">${I.refresh} ${T('Fetch details')}</button>` : T('See {settings}.', { settings: H(`<a href="#/setup">${T('Settings')}</a>`) })}</p>`;
+  if (!p.items.length) h += `<p class="empty">${T('Empty. Use Save on any video to add it here.')}</p>`;
   else h += `<ol class="plrows">${p.items.map((v, i) => {
     CARDS[v.vid] = v;
     v.pl = p.id;
     const facts = factLine(v);
     return `<li class="row ${v.watched ? 'seen' : ''} ${v.vid === p.next ? 'nextup' : ''}" data-vid="${v.vid}" data-pl="${p.id}" draggable="true">
-      <span class="grip" title="Drag to reorder" aria-hidden="true">${I.grip}</span>
+      <span class="grip" title="${esc(t('Drag to reorder'))}" aria-hidden="true">${I.grip}</span>
       <span class="num">${i + 1}</span>
       <div class="thumb"><a href="${vhref(v)}" tabindex="-1" aria-hidden="true">${timg(v)}${v.dur ? `<span class="dur">${fmtDur(v.dur)}</span>` : ''}</a></div>
       <div class="text">${vt(v)}
         <div class="sub">${[chanLink(v), facts].filter(Boolean).join(' &middot; ')}</div>
-        ${v.vid === p.next ? '<span class="via next">Up next</span>' : ''}</div>
+        ${v.vid === p.next ? `<span class="via next">${T('Up next')}</span>` : ''}</div>
       <div class="tools">
-        <button class="ibtn" data-act="watch" title="Play" aria-label="Play">${I.play}</button>
-        <button class="ibtn ${v.watched ? 'on' : ''}" data-act="seen" title="${seenTitle(v.watched)}" aria-label="${seenTitle(v.watched)}">${I.check}</button>
-        <button class="ibtn" data-act="up" title="Move up (Shift-click: to the top)" aria-label="Move up">${I.up}</button>
-        <button class="ibtn" data-act="down" title="Move down (Shift-click: to the bottom)" aria-label="Move down">${I.down}</button>
-        <button class="ibtn" data-act="unlist" title="Remove from playlist" aria-label="Remove from playlist">${I.close}</button>
+        <button class="ibtn" data-act="watch" title="${esc(t('Play'))}" aria-label="${esc(t('Play'))}">${I.play}</button>
+        <button class="ibtn ${v.watched ? 'on' : ''}" data-act="seen" title="${esc(seenTitle(v.watched))}" aria-label="${esc(seenTitle(v.watched))}">${I.check}</button>
+        <button class="ibtn" data-act="up" title="${esc(t('Move up (Shift-click: to the top)'))}" aria-label="${esc(t('Move up'))}">${I.up}</button>
+        <button class="ibtn" data-act="down" title="${esc(t('Move down (Shift-click: to the bottom)'))}" aria-label="${esc(t('Move down'))}">${I.down}</button>
+        <button class="ibtn" data-act="unlist" title="${esc(t('Remove from playlist'))}" aria-label="${esc(t('Remove from playlist'))}">${I.close}</button>
       </div></li>`;
   }).join('')}</ol>`;
   main(h);
@@ -1048,25 +1103,25 @@ async function pagePlaylist(id) {
 
 // "Today", "Yesterday", a weekday within the last week, then the month; '' (an imported row without a date) is "Earlier"
 function dayLabel(when) {
-  if (!when) return 'Earlier';
+  if (!when) return t('Earlier');
   const d = new Date(when + 'T12:00'), now = new Date(B.today + 'T12:00'), days = Math.round((now - d) / 864e5);
-  if (days <= 0) return 'Today';
-  if (days === 1) return 'Yesterday';
-  if (days < 7) return d.toLocaleDateString(undefined, { weekday: 'long' });
-  return d.toLocaleDateString(undefined, d.getFullYear() === now.getFullYear() ? { month: 'long' } : { month: 'long', year: 'numeric' });
+  if (days <= 0) return t('Today');
+  if (days === 1) return t('Yesterday');
+  if (days < 7) return d.toLocaleDateString(LOC, { weekday: 'long' });
+  return d.toLocaleDateString(LOC, d.getFullYear() === now.getFullYear() ? { month: 'long' } : { month: 'long', year: 'numeric' });
 }
-const libraryHead = tab => `<div class="pagehead"><h2>Library</h2></div>
-    <div class="tabs"><a href="#/library" class="${tab ? '' : 'on'}">History</a><a href="#/library/liked" class="${tab === 'liked' ? 'on' : ''}">Liked</a>${NATIVE ? `<a href="#/library/downloads" class="${tab === 'downloads' ? 'on' : ''}">Downloads</a>` : ''}</div>`;
+const libraryHead = tab => `<div class="pagehead"><h2>${T('Library')}</h2></div>
+    <div class="tabs"><a href="#/library" class="${tab ? '' : 'on'}">${T('History')}</a><a href="#/library/liked" class="${tab === 'liked' ? 'on' : ''}">${T('Liked')}</a>${NATIVE ? `<a href="#/library/downloads" class="${tab === 'downloads' ? 'on' : ''}">${T('Downloads')}</a>` : ''}</div>`;
 async function pageLibrary(tab) {
-  if (tab === 'downloads' && NATIVE) { pageTitle = 'Downloads'; return renderDownloads(await fresh(dlList())); }
+  if (tab === 'downloads' && NATIVE) { pageTitle = t('Downloads'); return renderDownloads(await fresh(dlList())); }
   const liked = tab === 'liked';
   const d = await pg(liked ? '/liked' : '/history');
-  pageTitle = liked ? 'Liked' : 'History';
+  pageTitle = liked ? t('Liked') : t('History');
   let h = libraryHead(liked ? 'liked' : '');
   if (liked) {
-    h += d.items.length ? grid(d.items) : '<p class="empty">No likes yet. Use the thumbs-up on a video\'s page, or the three-dot menu on any card.</p>';
-    if (d.disliked.length) h += `<h3 class="sechead">Disliked</h3><div class="rows">${d.disliked.map(v => `<div class="r plain" data-vid="${v.vid}">
-      <div class="name"><a href="#/v/${v.vid}">${esc(v.title)}</a></div><button class="pill" data-act="unrate">Remove dislike</button></div>`).join('')}</div>`;
+    h += d.items.length ? grid(d.items) : `<p class="empty">${T("No likes yet. Use the thumbs-up on a video's page, or the three-dot menu on any card.")}</p>`;
+    if (d.disliked.length) h += `<h3 class="sechead">${T('Disliked')}</h3><div class="rows">${d.disliked.map(v => `<div class="r plain" data-vid="${v.vid}">
+      <div class="name"><a href="#/v/${v.vid}">${esc(v.title)}</a></div><button class="pill" data-act="unrate">${T('Remove dislike')}</button></div>`).join('')}</div>`;
   } else {
     const groups = [];                // consecutive videos under the same label; the list comes newest first
     for (const v of d.items) {
@@ -1074,10 +1129,10 @@ async function pageLibrary(tab) {
       if (!groups.length || groups[groups.length - 1][0] !== label) groups.push([label, []]);
       groups[groups.length - 1][1].push(v);
     }
-    if (d.started.length) h += `<h3 class="sechead">Not finished</h3>${grid(d.started)}`;
-    h += groups.map(([label, items]) => `<h3 class="sechead">${esc(label)}</h3>${grid(items)}`).join('') || (d.started.length ? '' : '<p class="empty">Nothing watched yet.</p>');
-    if (d.hidden.length) h += `<h3 class="sechead">Hidden videos</h3><div class="rows">${d.hidden.map(v => `<div class="r plain" data-vid="${v.vid}">
-      <div class="name">${esc(v.title)}</div><button class="pill" data-act="unhide">Bring back</button></div>`).join('')}</div>`;
+    if (d.started.length) h += `<h3 class="sechead">${T('Not finished')}</h3>${grid(d.started)}`;
+    h += groups.map(([label, items]) => `<h3 class="sechead">${esc(label)}</h3>${grid(items)}`).join('') || (d.started.length ? '' : `<p class="empty">${T('Nothing watched yet.')}</p>`);
+    if (d.hidden.length) h += `<h3 class="sechead">${T('Hidden videos')}</h3><div class="rows">${d.hidden.map(v => `<div class="r plain" data-vid="${v.vid}">
+      <div class="name">${esc(v.title)}</div><button class="pill" data-act="unhide">${T('Bring back')}</button></div>`).join('')}</div>`;
   }
   main(h);
 }
@@ -1086,21 +1141,22 @@ async function pageLibrary(tab) {
 // saving and watching videos of), each with why and a few of its videos: follow it, or say "not interested".
 async function pageDiscover() {
   const d = await pg('/discover');
-  let h = `<div class="pagehead headrow"><h2>Discover</h2><span style="flex:1"></span>
-    <button class="pill" data-act="sugrefresh" title="Look again at the channels that the ones you follow feature, and fetch the suggested channels' latest videos">${I.refresh} Look again</button></div>`;
+  let h = `<div class="pagehead headrow"><h2>${T('Discover')}</h2><span style="flex:1"></span>
+    <button class="pill" data-act="sugrefresh" title="${esc(t("Look again at the channels that the ones you follow feature, and fetch the suggested channels' latest videos"))}">${I.refresh} ${T('Look again')}</button></div>`;
   if (d.channels.length) {
     h += d.channels.map(c => `<section class="sugg" data-cid="${esc(c.cid)}">
       <div class="r"><div class="avatar">${initial(c.name)}</div>
         <div class="name"><a href="#/channel/${enc(c.name)}"><b>${esc(c.name)}</b></a><div class="sub">${esc(c.why)}</div></div>
         ${followBtn(c.name, false, c.cid)}
-        <button class="pill" data-act="sugno" data-cid="${esc(c.cid)}" data-name="${esc(c.name)}">Not interested</button></div>
+        <button class="pill" data-act="sugno" data-cid="${esc(c.cid)}" data-name="${esc(c.name)}">${T('Not interested')}</button></div>
       ${c.items.length ? `<div class="grid">${c.items.map(card).join('')}</div>` : ''}</section>`).join('');
   } else {
-    h += `<p class="empty">${d.checked ? 'No suggestions right now.' : 'Nothing looked at yet: suggestions are gathered in the background, or now with Look again.'}
-      Channels you keep saving or watching videos of show up here${B.has_key ? ', and so do the channels that the ones you follow feature on their pages' : '; with a YouTube API key (see <a class="link" href="#/setup">Settings</a>), so do the channels that the ones you follow feature on their pages'}.</p>`;
+    h += `<p class="empty">${d.checked ? T('No suggestions right now.') : T('Nothing looked at yet: suggestions are gathered in the background, or now with Look again.')}${SP}${B.has_key
+      ? T('Channels you keep saving or watching videos of show up here, and so do the channels that the ones you follow feature on their pages.')
+      : T('Channels you keep saving or watching videos of show up here; with a YouTube API key (see {settings}), so do the channels that the ones you follow feature on their pages.', { settings: setupLink() })}</p>`;
   }
-  if (d.dismissed.length) h += `<details class="howto dismissed"><summary>Not interested</summary><div class="rows">${d.dismissed.map(c => `<div class="r plain">
-      <div class="name"><b>${esc(c.name)}</b></div><button class="pill" data-act="sugyes" data-cid="${esc(c.cid)}" data-name="${esc(c.name)}">Bring back</button></div>`).join('')}</div></details>`;
+  if (d.dismissed.length) h += `<details class="howto dismissed"><summary>${T('Not interested')}</summary><div class="rows">${d.dismissed.map(c => `<div class="r plain">
+      <div class="name"><b>${esc(c.name)}</b></div><button class="pill" data-act="sugyes" data-cid="${esc(c.cid)}" data-name="${esc(c.name)}">${T('Bring back')}</button></div>`).join('')}</div></details>`;
   main(h);
 }
 
@@ -1110,77 +1166,82 @@ function nativeSettings() {
   try { p = JSON.parse(NATIVE.prefs()); } catch { /* an older app: none to show */ }
   const nsw = (key, name, text) => `<label class="setting"><span><b>${name}</b><span>${text}</span></span>
       <input type="checkbox" class="switch" data-nat="${key}" ${p[key] ? 'checked' : ''}></label>`;
-  return `<h3 class="sechead">On this phone</h3>
-    ${nsw('pip', 'Picture in picture', 'Leaving the app while a video plays keeps it going in a small window. Off, it keeps playing as sound only; lock the screen and it plays on either way, with controls on the lock screen.')}
-    ${nsw('gestures', 'Swipe and double-tap', 'In the player: double-tap the left or right side to go back or ahead 10 seconds, and swipe up or down on the left for brightness, on the right for volume.')}
-    ${nsw('audio_only', 'Sound only', 'Fetch the sound alone, without the picture: less data, and good for talks you only listen to. The player has a button to switch for one video.')}
-    <label class="setting"><span><b>Picture quality</b><span>The tallest picture the phone's player picks to start with; the player's menu changes it for one video.</span></span>
-      <select class="field" data-nat="quality" aria-label="Picture quality">${[360, 480, 720, 1080, 1440, 2160].map(v => `<option value="${v}" ${+p.quality === v ? 'selected' : ''}>${v}p</option>`).join('')}</select></label>`;
+  return `<h3 class="sechead">${T('On this phone')}</h3>
+    ${nsw('pip', T('Picture in picture'), T('Leaving the app while a video plays keeps it going in a small window. Off, it keeps playing as sound only; lock the screen and it plays on either way, with controls on the lock screen.'))}
+    ${nsw('gestures', T('Swipe and double-tap'), T('In the player: double-tap the left or right side to go back or ahead 10 seconds, and swipe up or down on the left for brightness, on the right for volume.'))}
+    ${nsw('audio_only', T('Sound only'), T('Fetch the sound alone, without the picture: less data, and good for talks you only listen to. The player has a button to switch for one video.'))}
+    <label class="setting"><span><b>${T('Picture quality')}</b><span>${T("The tallest picture the phone's player picks to start with; the player's menu changes it for one video.")}</span></span>
+      <select class="field" data-nat="quality" aria-label="${esc(t('Picture quality'))}">${[360, 480, 720, 1080, 1440, 2160].map(v => `<option value="${v}" ${+p.quality === v ? 'selected' : ''}>${v}p</option>`).join('')}</select></label>`;
 }
 
 function pageSetup() {
-  const n = x => x.toLocaleString();
+  const n = x => x.toLocaleString(LOC);
+  const ext = (url, name) => H(`<a href="${url}" target="_blank" rel="noopener">${name}</a>`);   // a link out, inside a sentence
   const sw = (key, name, text) => `<label class="setting"><span><b>${name}</b><span>${text}</span></span>
       <input type="checkbox" class="switch" data-set="${key}" ${B.settings[key] ? 'checked' : ''}></label>`;
   const imp = B.imported;
-  main(`<div class="pagehead"><h2>Settings</h2></div>
+  // names of buttons on Google's own pages stay as Google writes them (in English)
+  const b = s => H(`<b>${s}</b>`), c = s => H(`<code>${s}</code>`);
+  main(`<div class="pagehead"><h2>${T('Settings')}</h2></div>
     <div class="about">
-    ${sw('ask_intent', 'Ask what I am here for', 'Before the first video of a sitting, one tap: learn something, unwind, or just this video. The answer is shown back when a video ends, counted on the Review page, and "just this video" checks with you before playing a second one.')}
-    ${sw('calm', 'Calm presentation', 'No view counts, and no "new" dots or badges asking for attention. Uploads from followed channels still arrive in your queue.')}
-    ${sw('hide_watched', 'Hide played videos', 'Watched videos disappear from the home page, Discover, search and channel pages instead of showing dimmed. The Library and playlists still list them.')}
-    ${sw('dearrow', 'Video frames and plain titles (DeArrow)', 'Show a frame from the video instead of the uploader\'s thumbnail, and the community-written title from <a href="https://dearrow.ajay.app" target="_blank" rel="noopener">DeArrow</a> where one exists. Hover a title to see the original. Video ids are looked up on DeArrow\'s servers (by hash prefix).')}
-    ${NATIVE ? '' : sw('captions', 'Captions', 'Show captions in the player, where the video has them. The CC button and the c key in the player change this too.')}
-    ${sw('sponsorblock', 'Skip sponsor segments (SponsorBlock)', 'Sponsor reads, intros, reminders to subscribe and the like, as marked by viewers on <a href="https://sponsor.ajay.app" target="_blank" rel="noopener">SponsorBlock</a>. Each kind is skipped (with an undo), offered with a Skip button, or left alone, as set below. Video ids are looked up by hash prefix; nothing is sent back.')}
-    <details class="howto sbcats"><summary>What to do with each kind of segment</summary>
+    ${sw('ask_intent', T('Ask what I am here for'), T('Before the first video of a sitting, one tap: learn something, unwind, or just this video. The answer is shown back when a video ends, counted on the Review page, and "just this video" checks with you before playing a second one.'))}
+    ${sw('calm', T('Calm presentation'), T('No view counts, and no "new" dots or badges asking for attention. Uploads from followed channels still arrive in your queue.'))}
+    ${sw('hide_watched', T('Hide played videos'), T('Watched videos disappear from the home page, Discover, search and channel pages instead of showing dimmed. The Library and playlists still list them.'))}
+    ${sw('dearrow', T('Video frames and plain titles (DeArrow)'), T("Show a frame from the video instead of the uploader's thumbnail, and the community-written title from {dearrow} where one exists. Hover a title to see the original. Video ids are looked up on DeArrow's servers (by hash prefix).", { dearrow: ext('https://dearrow.ajay.app', 'DeArrow') }))}
+    ${NATIVE ? '' : sw('captions', T('Captions'), T('Show captions in the player, where the video has them. The CC button and the c key in the player change this too.'))}
+    ${sw('sponsorblock', T('Skip sponsor segments (SponsorBlock)'), T('Sponsor reads, intros, reminders to subscribe and the like, as marked by viewers on {sponsorblock}. Each kind is skipped (with an undo), offered with a Skip button, or left alone, as set below. Video ids are looked up by hash prefix; nothing is sent back.', { sponsorblock: ext('https://sponsor.ajay.app', 'SponsorBlock') }))}
+    <details class="howto sbcats"><summary>${T('What to do with each kind of segment')}</summary>
       ${Object.entries(B.sb_cats).map(([k, c]) => `<label class="setting"><span><b><i class="sbdot" style="background:${esc(c.color)}"></i>${esc(c.name)}</b></span>
-        <select class="field" data-sb="${k}" aria-label="${esc(c.name)}">${[['skip', 'Skip it'], ['ask', 'Show a Skip button'], ['off', 'Leave it']].map(([v, t]) => `<option value="${v}" ${B.sb[k] === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('')}
+        <select class="field" data-sb="${k}" aria-label="${esc(c.name)}">${[['skip', t('Skip it')], ['ask', t('Show a Skip button')], ['off', t('Leave it')]].map(([v, label]) => `<option value="${v}" ${B.sb[k] === v ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label>`).join('')}
     </details>
-    <label class="setting"><span><b>Playback speed</b><span>The speed every video starts at. You can still change it in the player.</span></span>
-      <select class="field" data-num="speed" aria-label="Playback speed">${[1, 1.25, 1.5, 1.75, 2].map(v => `<option value="${v}" ${B.speed === v ? 'selected' : ''}>${v === 1 ? 'Normal' : v + '×'}</option>`).join('')}</select></label>
-    ${NATIVE ? `<label class="setting"><span><b>Download quality</b><span>The tallest picture a download may have. Higher takes more space: an hour at 720p is about 1 GB.</span></span>
-      <select class="field" data-num="dl_quality" aria-label="Download quality">${[360, 480, 720, 1080].map(v => `<option value="${v}" ${B.dl_quality === v ? 'selected' : ''}>${v}p</option>`).join('')}</select></label>
+    <label class="setting"><span><b>${T('Playback speed')}</b><span>${T('The speed every video starts at. You can still change it in the player.')}</span></span>
+      <select class="field" data-num="speed" aria-label="${esc(t('Playback speed'))}">${[1, 1.25, 1.5, 1.75, 2].map(v => `<option value="${v}" ${B.speed === v ? 'selected' : ''}>${v === 1 ? esc(t('Normal')) : v + '×'}</option>`).join('')}</select></label>
+    ${NATIVE ? `<label class="setting"><span><b>${T('Download quality')}</b><span>${T('The tallest picture a download may have. Higher takes more space: an hour at 720p is about 1 GB.')}</span></span>
+      <select class="field" data-num="dl_quality" aria-label="${esc(t('Download quality'))}">${[360, 480, 720, 1080].map(v => `<option value="${v}" ${B.dl_quality === v ? 'selected' : ''}>${v}p</option>`).join('')}</select></label>
     ${nativeSettings()}` : ''}
-    <label class="setting"><span><b>Keep long uploads off Home</b><span>New videos from channels you follow that run longer than this stay on the Following page and never enter the home page queue. To keep one channel off Home altogether, use the house button next to it on Following.</span></span>
-      <select class="field" data-num="home_max_len" aria-label="Longest upload shown on Home">${[[0, 'No limit'], [3600, 'Over 1 hour'], [7200, 'Over 2 hours'], [10800, 'Over 3 hours']].map(([v, t]) => `<option value="${v}" ${B.home_max_len === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    <label class="setting"><span><b>${T('Keep long uploads off Home')}</b><span>${T('New videos from channels you follow that run longer than this stay on the Following page and never enter the home page queue. To keep one channel off Home altogether, use the house button next to it on Following.')}</span></span>
+      <select class="field" data-num="home_max_len" aria-label="${esc(t('Longest upload shown on Home'))}">${[[0, t('No limit')], [3600, t('Over 1 hour')], [7200, t('Over 2 hours')], [10800, t('Over 3 hours')]].map(([v, label]) => `<option value="${v}" ${B.home_max_len === v ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label>
 
-    <h3 class="sechead">Bring in your YouTube data</h3>
-    <p class="fine">Watch history, likes, subscriptions and playlists, from a Google Takeout export. You see what is in it before anything changes. The files go only to your own server.</p>
+    ${PT.profiles.length > 1 ? `<h3 class="sechead">${T('Language')}</h3>
+    <p class="fine">${T('Each language has its own follows, playlists, history and settings; its menus are in that language, and YouTube searches and suggested channels keep to it.')}</p>
+    <div class="chips">${PT.profiles.map(p => `<a class="pill${p.base === PT.base ? ' on' : ''}" href="${esc(p.base)}/" lang="${esc(p.lang)}" title="${esc(p.english)}">${esc(p.name)}</a>`).join(' ')}</div>` : ''}
+
+    <h3 class="sechead">${T('Bring in your YouTube data')}</h3>
+    <p class="fine">${T('Watch history, likes, subscriptions and playlists, from a Google Takeout export. You see what is in it before anything changes. The files go only to your own server.')}</p>
     <div class="drop" id="todrop">
-      <span>Drop the Takeout .zip or folder here, or</span>
-      <label class="pill solid">Choose .zip<input type="file" id="tofiles" accept=".zip,.csv,.json,.html" multiple hidden></label>
-      <label class="pill">Choose folder<input type="file" id="todir" webkitdirectory hidden></label>
+      <span>${T('Drop the Takeout .zip or folder here, or')}</span>
+      <label class="pill solid">${T('Choose .zip')}<input type="file" id="tofiles" accept=".zip,.csv,.json,.html" multiple hidden></label>
+      <label class="pill">${T('Choose folder')}<input type="file" id="todir" webkitdirectory hidden></label>
     </div>
-    <details class="howto"><summary>How to get the export</summary><ol>
-      <li>On <a href="https://takeout.google.com/" target="_blank" rel="noopener">takeout.google.com</a>, click <b>Deselect all</b>, then tick <b>YouTube and YouTube Music</b>.</li>
-      <li>Under <b>All YouTube data included</b>, untick <b>videos</b> so the download stays small.</li>
-      <li><b>Next step &rarr; Create export</b>. Google emails a link when it is ready.</li>
-      <li>Drop the downloaded .zip here as it is; no need to unzip it.</li>
+    <details class="howto"><summary>${T('How to get the export')}</summary><ol>
+      <li>${T('On {site}, click {deselect}, then tick {youtube}.', { site: ext('https://takeout.google.com/', 'takeout.google.com'), deselect: b('Deselect all'), youtube: b('YouTube and YouTube Music') })}</li>
+      <li>${T('Under {all}, untick {videos} so the download stays small.', { all: b('All YouTube data included'), videos: b('videos') })}</li>
+      <li>${T('{create}. Google emails a link when it is ready.', { create: b('Next step &rarr; Create export') })}</li>
+      <li>${T('Drop the downloaded .zip here as it is; no need to unzip it.')}</li>
     </ol></details>
     <div id="takeoutres"></div>
-    ${imp.watched || imp.ratings ? `<p class="fine undoimp">${n(imp.watched)} watched marks and ${n(imp.ratings)} likes here came from Takeout.
-      <button class="pill danger" data-act="forgetimport" title="What you did in this app stays. Followed channels and playlists stay too.">Take them back</button></p>` : ''}
+    ${imp.watched || imp.ratings ? `<p class="fine undoimp">${T('{watched} watched marks and {likes} likes here came from Takeout.', { watched: n(imp.watched), likes: n(imp.ratings) })}
+      <button class="pill danger" data-act="forgetimport" title="${esc(t('What you did in this app stays. Followed channels and playlists stay too.'))}">${T('Take them back')}</button></p>` : ''}
 
-    <h3 class="sechead">YouTube API key</h3>
+    <h3 class="sechead">${T('YouTube API key')}</h3>
     <p class="fine">${B.has_key
-      ? 'Connected.'
-      : 'Not set. A free key adds video lengths, the older videos of the channels you follow, suggestions from the channels they feature, playlists and channels by link, and YouTube results under searches. New uploads, your playlists and the rest work without one.'}</p>
-    <details class="howto"><summary>How to get a key</summary>
+      ? T('Connected.')
+      : T('Not set. A free key adds video lengths, the older videos of the channels you follow, suggestions from the channels they feature, playlists and channels by link, and YouTube results under searches. New uploads, your playlists and the rest work without one.')}</p>
+    <details class="howto"><summary>${T('How to get a key')}</summary>
     <ol class="steps">
-      <li>Open <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">console.cloud.google.com</a> and sign in.</li>
-      <li>Top bar &rarr; project picker &rarr; <b>New project</b> (any name, e.g. "personaltube").</li>
-      <li><b>APIs &amp; Services &rarr; Library</b>, search <b>YouTube Data API v3</b>, click <b>Enable</b>.</li>
-      <li><b>APIs &amp; Services &rarr; Credentials &rarr; Create credentials &rarr; API key</b>. Copy the key.</li>
-      <li>Click the new key &rarr; <b>API restrictions &rarr; Restrict key &rarr; YouTube Data API v3</b> &rarr; Save.</li>
-      <li>Put it in the server's <code>~/personaltube/.env</code> as <code>YOUTUBE_API_KEY=…</code>, then restart it with <code>docker compose up -d</code> in <code>~/personaltube</code> there.</li>
-      <li>For the local copy on the laptop (<code>pixi run start</code>), keep it in the login keyring instead:
+      <li>${T('Open {site} and sign in.', { site: ext('https://console.cloud.google.com/', 'console.cloud.google.com') })}</li>
+      <li>${T('Top bar → project picker → {new} (any name, e.g. "personaltube").', { new: b('New project') })}</li>
+      <li>${T('{library}, search {api}, click {enable}.', { library: b('APIs &amp; Services &rarr; Library'), api: b('YouTube Data API v3'), enable: b('Enable') })}</li>
+      <li>${T('{path}. Copy the key.', { path: b('APIs &amp; Services &rarr; Credentials &rarr; Create credentials &rarr; API key') })}</li>
+      <li>${T('Click the new key → {path} → Save.', { path: b('API restrictions &rarr; Restrict key &rarr; YouTube Data API v3') })}</li>
+      <li>${T("Put it in the server's {env} as {line}, then restart it with {cmd} in {dir} there.", { env: c('~/personaltube/.env'), line: c('YOUTUBE_API_KEY=…'), cmd: c('docker compose up -d'), dir: c('~/personaltube') })}</li>
+      <li>${T('For the local copy on the laptop ({cmd}), keep it in the login keyring instead:', { cmd: c('pixi run start') })}
         <pre>secret-tool store --label="PersonalTube YouTube API key" service personaltube name YOUTUBE_API_KEY</pre></li>
     </ol>
-    <p class="fine">Free quota is 10,000 units a day. Checking uploads costs about 1 unit per 50 new videos, twice a day at most;
-      listing a followed channel's older videos about 20 units, once a month; suggestions about 1 unit per followed channel, once a week;
-      a search 100 units.</p></details>
+    <p class="fine">${T("Free quota is 10,000 units a day. Checking uploads costs about 1 unit per 50 new videos, twice a day at most; listing a followed channel's older videos about 20 units, once a month; suggestions about 1 unit per followed channel, once a week; a search 100 units.")}</p></details>
 
-    <h3 class="sechead">Keyboard</h3>
-    <p class="fine">Press <code>?</code> anywhere for the list of shortcuts.</p></div>`);
+    <h3 class="sechead">${T('Keyboard')}</h3>
+    <p class="fine">${T('Press {key} anywhere for the list of shortcuts.', { key: c('?') })}</p></div>`);
 }
 
 // The last seven days, laid out for you to judge rather than to keep you going.
@@ -1189,39 +1250,40 @@ async function pageReview() {
   const max = Math.max(...d.days.map(x => x.secs), 1);
   const rated = d.worth + d.not_worth;
   const diff = d.total - d.prev;
-  const came = Object.entries(d.intents).filter(([, n]) => n).map(([k, n]) => `${n}&times; ${INTENT_TEXT[k]}`).join(', ');
+  const came = Object.entries(d.intents).filter(([, n]) => n).map(([k, n]) => T(INTENT_TIMES[k], { n })).join(esc(t(', ')));
   const list = (title, rows) => rows.length ? `<div><h4>${title}</h4>${rows.map(r => `<div class="rrow"><span>${esc(r.name)}</span><span class="muted">${fmtMin(r.secs)}</span></div>`).join('')}</div>` : '';
-  main(`<div class="pagehead"><h2>Review</h2></div>
+  main(`<div class="pagehead"><h2>${T('Review')}</h2></div>
     <div class="review">
     <div class="stats">
-      <div class="stat"><b>${fmtMin(d.total)}</b><span>played this week${d.prev ? ` &middot; ${fmtMin(Math.abs(diff))} ${diff >= 0 ? 'more' : 'less'} than the week before` : ''}</span></div>
-      <div class="stat"><b>${d.finished.length}</b><span>video${d.finished.length === 1 ? '' : 's'} finished</span></div>
-      <div class="stat"><b>${rated ? `${d.worth} of ${rated}` : '&ndash;'}</b><span>rated worth your time${d.unrated ? ` &middot; ${d.unrated} not rated` : ''}</span></div>
+      <div class="stat"><b>${fmtMin(d.total)}</b><span>${T('played this week')}${d.prev ? ` &middot; ${diff >= 0 ? T('{time} more than the week before', { time: fmtMin(Math.abs(diff)) }) : T('{time} less than the week before', { time: fmtMin(Math.abs(diff)) })}` : ''}</span></div>
+      <div class="stat"><b>${d.finished.length}</b><span>${d.finished.length === 1 ? T('video finished') : T('videos finished')}</span></div>
+      <div class="stat"><b>${rated ? T('{n} of {total}', { n: d.worth, total: rated }) : '&ndash;'}</b><span>${T('rated worth your time')}${d.unrated ? ` &middot; ${T('{n} not rated', { n: d.unrated })}` : ''}</span></div>
     </div>
-    ${d.total ? '' : '<p class="note">Playback time is counted from now on, so this fills in as you watch.</p>'}
-    <div class="days">${d.days.map(x => `<div class="rrow"><span>${new Date(x.day + 'T12:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' })}</span>
+    ${d.total ? '' : `<p class="note">${T('Playback time is counted from now on, so this fills in as you watch.')}</p>`}
+    <div class="days">${d.days.map(x => `<div class="rrow"><span>${new Date(x.day + 'T12:00').toLocaleDateString(LOC, { weekday: 'short', day: 'numeric' })}</span>
       <span class="progress"><i style="width:${100 * x.secs / max}%"></i></span><span class="muted">${x.secs ? fmtMin(x.secs) : '&ndash;'}</span></div>`).join('')}</div>
-    ${came ? `<p class="came">You came ${came}.</p>` : ''}
-    <div class="where">${list('Where the time went', d.channels)}</div>
+    ${came ? `<p class="came">${T('You came {list}.', { list: H(came) })}</p>` : ''}
+    <div class="where">${list(T('Where the time went'), d.channels)}</div>
     </div>
-    ${d.finished.length ? '<h3 class="sechead">Finished this week</h3>' + grid(d.finished) : ''}`);
+    ${d.finished.length ? `<h3 class="sechead">${T('Finished this week')}</h3>` + grid(d.finished) : ''}`);
 }
 
 // Where "Done for now" leads: nothing to click on.
 async function pageDone() {
   await fresh(reboot());
-  main(`<div class="donepage"><h2>That's it for now.</h2>
-    ${tallyText(B.tally) ? `<p>${esc(tallyText(B.tally))}.</p>` : ''}
-    <p class="muted">Your queue will still be here. You can close this tab.</p>
-    <p><a class="link" href="#/review">This week in review</a></p></div>`);
+  main(`<div class="donepage"><h2>${T("That's it for now.")}</h2>
+    ${tallyText(B.tally) ? `<p>${T('{tally}.', { tally: tallyText(B.tally) })}</p>` : ''}
+    <p class="muted">${T('Your queue will still be here. You can close this tab.')}</p>
+    <p><a class="link" href="#/review">${T('This week in review')}</a></p></div>`);
 }
 
 // ---------------------------------------------------------------- router
 
-const notFound = () => main('<div class="pagehead"><h2>Page not found</h2><p class="sub">There is nothing at this address. <a class="link" href="#/">Back to home</a></p></div>');
+const notFound = () => main(`<div class="pagehead"><h2>${T('Page not found')}</h2><p class="sub">${T('There is nothing at this address.')} <a class="link" href="#/">${T('Back to home')}</a></p></div>`);
 const routeName = () => location.hash.replace(/^#\/?/, '').split(/[/?]/)[0];
 
-// The tab title: a page sets pageTitle for a name of its own (a video, a channel, a playlist); the rest are fixed.
+// The tab title: a page sets pageTitle for a name of its own (a video, a channel, a playlist); the rest are fixed
+// (English keys, translated when used).
 let pageTitle = '';
 const TITLES = { discover: 'Discover', following: 'Following', playlists: 'Playlists', review: 'Review', setup: 'Settings', done: 'Done for now' };
 
@@ -1263,7 +1325,7 @@ async function route() {
   clearTimeout(slow);
   if (my !== routeSeq) return;
   document.body.classList.remove('loading');
-  const title = pageTitle || TITLES[routeName()];
+  const title = pageTitle || (TITLES[routeName()] && t(TITLES[routeName()]));
   document.title = title ? `${title} · PersonalTube` : 'PersonalTube';
   dearrow();
 }
@@ -1309,7 +1371,7 @@ function markSeen(vid, on) {
       if (b.hasAttribute('aria-label')) b.setAttribute('aria-label', seenTitle(on));
       if (!b.classList.contains('tbtn')) b.classList.toggle('on', on);
       const lbl = $('.lbl', b);
-      if (lbl) lbl.textContent = seenLabel(on);
+      if (lbl) lbl.innerHTML = seenLabel(on);
     });
   });
 }
@@ -1333,7 +1395,7 @@ const hidesWatched = () => B.settings.hide_watched && !/^#\/(v|playlist|library|
 async function setWatched(vid, on) {
   await api('/watched/' + vid, { watched: on });
   if (on && hidesWatched()) {
-    toast('Marked watched and hidden.', async () => { await api('/watched/' + vid, { watched: false }); await refresh(); });
+    toast(t('Marked watched and hidden.'), async () => { await api('/watched/' + vid, { watched: false }); await refresh(); });
     return refresh();
   }
   markSeen(vid, on);
@@ -1361,58 +1423,61 @@ function openPopup(html, vid, anchor, host) {
 function menuPopup(vid, anchor, host) {
   const on = !!(CARDS[vid] && CARDS[vid].watched), r = (CARDS[vid] && CARDS[vid].rating) || 0;
   const why = CARDS[vid] && CARDS[vid].reason, nextIn = why && why.kind === 'next' ? why : null;   // a playlist's card on Home
-  openPopup(`<button class="mi" data-act="watch">${I.play}<span>Play now</span></button>
-    <button class="mi" data-act="like">${I.like}<span>${r > 0 ? 'Remove like' : 'More like this'}</span></button>
-    <button class="mi" data-act="dislike">${I.dislike}<span>${r < 0 ? 'Remove dislike' : 'Fewer like this'}</span></button>
-    <button class="mi" data-act="seen">${I.check}<span>${seenTitle(on)}</span></button>
-    <button class="mi" data-act="later">${I.clock}<span>${laterTitle(!!(CARDS[vid] && CARDS[vid].later))}</span></button>
-    <button class="mi" data-act="list">${I.save}<span>Save to playlist</span></button>
-    ${!NATIVE ? '' : CARDS[vid] && CARDS[vid].dl ? `<button class="mi" data-act="dlrm">${I.dl}<span>Remove the download</span></button>`
-      : DLJOBS[vid] && DLJOBS[vid].state !== 'error' ? '' : `<button class="mi" data-act="dl">${I.dl}<span>Download</span></button>`}
-    ${nextIn ? `<button class="mi" data-act="plpin" data-id="${nextIn.playlist}" data-q="${nextIn.pin ? 1 : 0}" data-name="${esc(nextIn.text.replace(/^Next in: /, ''))}">${I.pin}<span>${nextIn.pin ? 'Unpin this playlist from Home' : 'Pin this playlist to Home'}</span></button>
-      <button class="mi" data-act="plquiet" data-id="${nextIn.playlist}" data-q="0" data-name="${esc(nextIn.text.replace(/^Next in: /, ''))}">${I.home}<span>Keep this playlist off Home</span></button>` : ''}
-    <button class="mi" data-act="hide">${I.hide}<span>Hide video forever</span></button>`, vid, anchor, host);
+  // (the playlist's name from the sidebar's list: the reason's text may be in another language)
+  const plName = nextIn && ((B.playlists.find(p => p.id === nextIn.playlist) || {}).name || nextIn.text.replace(/^Next in: /, ''));
+  openPopup(`<button class="mi" data-act="watch">${I.play}<span>${T('Play now')}</span></button>
+    <button class="mi" data-act="like">${I.like}<span>${r > 0 ? T('Remove like') : T('More like this')}</span></button>
+    <button class="mi" data-act="dislike">${I.dislike}<span>${r < 0 ? T('Remove dislike') : T('Fewer like this')}</span></button>
+    <button class="mi" data-act="seen">${I.check}<span>${seenTitle(on, T)}</span></button>
+    <button class="mi" data-act="later">${I.clock}<span>${laterTitle(!!(CARDS[vid] && CARDS[vid].later), T)}</span></button>
+    <button class="mi" data-act="list">${I.save}<span>${T('Save to playlist')}</span></button>
+    ${!NATIVE ? '' : CARDS[vid] && CARDS[vid].dl ? `<button class="mi" data-act="dlrm">${I.dl}<span>${T('Remove the download')}</span></button>`
+      : DLJOBS[vid] && DLJOBS[vid].state !== 'error' ? '' : `<button class="mi" data-act="dl">${I.dl}<span>${T('Download')}</span></button>`}
+    ${nextIn ? `<button class="mi" data-act="plpin" data-id="${nextIn.playlist}" data-q="${nextIn.pin ? 1 : 0}" data-name="${esc(plName)}">${I.pin}<span>${nextIn.pin ? T('Unpin this playlist from Home') : T('Pin this playlist to Home')}</span></button>
+      <button class="mi" data-act="plquiet" data-id="${nextIn.playlist}" data-q="0" data-name="${esc(plName)}">${I.home}<span>${T('Keep this playlist off Home')}</span></button>` : ''}
+    <button class="mi" data-act="hide">${I.hide}<span>${T('Hide video forever')}</span></button>`, vid, anchor, host);
 }
 // The picker ticks the playlists that already hold the video; clicking one adds or removes it and the picker stays.
 async function listPopup(vid, anchor, host) {
   let ids = [];
   try { ids = (await api('/playlists/of/' + vid)).ids; } catch { /* no ticks this time */ }
-  openPopup(`<div class="mh">Save to playlist</div>
-    ${B.playlists.map(p => { const on = ids.includes(p.id); return `<button class="mi ${on ? 'in' : ''}" data-addto="${p.id}" role="menuitemcheckbox" aria-checked="${on}">${on ? I.check : I.list}<span>${esc(p.name)}</span></button>`; }).join('') || '<div class="mnone">No playlists yet</div>'}
-    <form id="popnew"><input class="field" type="text" name="name" placeholder="New playlist" aria-label="New playlist name"><button class="pill">Add</button></form>`, vid, anchor, host);
+  openPopup(`<div class="mh">${T('Save to playlist')}</div>
+    ${B.playlists.map(p => { const on = ids.includes(p.id); return `<button class="mi ${on ? 'in' : ''}" data-addto="${p.id}" role="menuitemcheckbox" aria-checked="${on}">${on ? I.check : I.list}<span>${esc(p.name)}</span></button>`; }).join('') || `<div class="mnone">${T('No playlists yet')}</div>`}
+    <form id="popnew"><input class="field" type="text" name="name" placeholder="${esc(t('New playlist'))}" aria-label="${esc(t('New playlist name'))}"><button class="pill">${T('Add')}</button></form>`, vid, anchor, host);
 }
 
 document.addEventListener('click', async e => {
   const pop = $('#popup');
-  const t = e.target.closest('[data-act],[data-follow],[data-addto]');
-  if (!t) { if (!e.target.closest('#popup')) closePopup(); return; }
-  const inPop = pop.contains(t);
-  const host = inPop ? popHost : t.closest('[data-vid]');
+  const tg = e.target.closest('[data-act],[data-follow],[data-addto]');
+  if (!tg) { if (!e.target.closest('#popup')) closePopup(); return; }
+  const inPop = pop.contains(tg);
+  const host = inPop ? popHost : tg.closest('[data-vid]');
   const vid = inPop ? pop.dataset.pv : host && host.dataset.vid;
-  const anchor = inPop ? popAnchor : t;
-  if (inPop && t.dataset.act && t.dataset.act !== 'list') closePopup();
-  else if (!inPop && !pop.hidden && t.dataset.act !== 'menu' && t.dataset.act !== 'list') closePopup();
+  const anchor = inPop ? popAnchor : tg;
+  if (inPop && tg.dataset.act && tg.dataset.act !== 'list') closePopup();
+  else if (!inPop && !pop.hidden && tg.dataset.act !== 'menu' && tg.dataset.act !== 'list') closePopup();
   try {
-    if (t.dataset.follow !== undefined) {
-      const on = t.dataset.on !== '1';
-      await api('/follow', { channel: t.dataset.follow, cid: t.dataset.cid, follow: on });
-      toast(on ? `Following ${t.dataset.follow}` + (B.has_key ? '. Its older videos arrive in a while.' : '') : `Unfollowed ${t.dataset.follow}`);
+    if (tg.dataset.follow !== undefined) {
+      const on = tg.dataset.on !== '1';
+      await api('/follow', { channel: tg.dataset.follow, cid: tg.dataset.cid, follow: on });
+      const channel = tg.dataset.follow;
+      toast(on ? (B.has_key ? t('Following {channel}. Its older videos arrive in a while.', { channel }) : t('Following {channel}', { channel })) : t('Unfollowed {channel}', { channel }));
       if (!location.hash.startsWith('#/v/')) return await refresh();
-      t.dataset.on = on ? 1 : 0;           // keep the player running: update in place
-      t.textContent = on ? 'Following' : 'Follow';
-      t.classList.toggle('solid', !on);
+      tg.dataset.on = on ? 1 : 0;           // keep the player running: update in place
+      tg.innerHTML = followLabel(on);
+      tg.classList.toggle('solid', !on);
       return await reboot();
     }
-    if (t.dataset.addto !== undefined) {
-      const on = !t.classList.contains('in'), pid = +t.dataset.addto, pv = pop.dataset.pv, at = popAnchor, ph = popHost;
+    if (tg.dataset.addto !== undefined) {
+      const on = !tg.classList.contains('in'), pid = +tg.dataset.addto, pv = pop.dataset.pv, at = popAnchor, ph = popHost;
       await api(`/playlists/${pid}/${on ? 'add' : 'remove'}`, { vid: pv });
       if (pid === B.watch_later) markLater(pv, on);
-      toast(on ? 'Saved to playlist' : 'Removed from playlist');
+      toast(on ? t('Saved to playlist') : t('Removed from playlist'));
       await reboot();
       if (!pop.hidden && pop.dataset.pv === pv) await listPopup(pv, at, ph);
       return;
     }
-    switch (t.dataset.act) {
+    switch (tg.dataset.act) {
       case 'undo': {
         const fn = toastUndo;
         toastUndo = null; $('#toast').classList.remove('on', 'act');
@@ -1430,7 +1495,7 @@ document.addEventListener('click', async e => {
         const row = !on && host && +host.dataset.pl === B.watch_later ? host : null, wl = B.watch_later;
         const before = row && row.nextElementSibling ? row.nextElementSibling.dataset.vid || null : null;
         await set(on);
-        return toast(on ? 'Saved to Watch later' : 'Removed from Watch later', async () => {
+        return toast(on ? t('Saved to Watch later') : t('Removed from Watch later'), async () => {
           if (!row) return set(!on);
           await api('/later/' + vid, { on: true });
           await api(`/playlists/${wl}/move`, { vid, before });
@@ -1439,38 +1504,38 @@ document.addEventListener('click', async e => {
         });
       }
       case 'sugno': case 'sugyes': {
-        const no = t.dataset.act === 'sugno', cid = t.dataset.cid, name = t.dataset.name;
+        const no = tg.dataset.act === 'sugno', cid = tg.dataset.cid, name = tg.dataset.name;
         await api('/suggest/dismiss', { cid, name, dismissed: no });
-        if (no) toast(`No more suggestions of ${name}.`, async () => { await api('/suggest/dismiss', { cid, name, dismissed: false }); await route(); });
+        if (no) toast(t('No more suggestions of {channel}.', { channel: name }), async () => { await api('/suggest/dismiss', { cid, name, dismissed: false }); await route(); });
         return route();
       }
       case 'sugrefresh': {
-        t.disabled = true; t.textContent = 'Looking…';
+        tg.disabled = true; tg.textContent = t('Looking…');
         const r = await api('/suggest/refresh', {});
-        toast(`${r.channels} channel${r.channels === 1 ? '' : 's'} to suggest` + (r.errors.length ? `; ${r.errors.length} problem(s): ${r.errors[0]}` : ''));
+        toast(tn(r.channels, '{n} channel to suggest', '{n} channels to suggest') + (r.errors.length ? t('; {n} problem(s): {first}', { n: r.errors.length, first: r.errors[0] }) : ''));
         return await route();
       }
       case 'quiet': {
-        const quiet = t.dataset.q !== '1';
-        await api('/follow/quiet', { channel: t.dataset.ch, quiet });
-        toast(quiet ? `${t.dataset.ch} stays off the home page. Still on Following.` : `${t.dataset.ch} is back on the home page.`);
+        const quiet = tg.dataset.q !== '1';
+        await api('/follow/quiet', { channel: tg.dataset.ch, quiet });
+        toast(quiet ? t('{channel} stays off the home page. Still on Following.', { channel: tg.dataset.ch }) : t('{channel} is back on the home page.', { channel: tg.dataset.ch }));
         return route();
       }
       case 'plpin': {
-        const pin = t.dataset.q !== '1';
-        await api(`/playlists/${t.dataset.id}/pin`, { pin });
-        toast(pin ? `${t.dataset.name} is pinned to the home page.` : `${t.dataset.name} is no longer pinned.`);
+        const pin = tg.dataset.q !== '1';
+        await api(`/playlists/${tg.dataset.id}/pin`, { pin });
+        toast(pin ? t('{name} is pinned to the home page.', { name: tg.dataset.name }) : t('{name} is no longer pinned.', { name: tg.dataset.name }));
         return route();
       }
       case 'plquiet': {
-        const id = t.dataset.id, name = t.dataset.name, quiet = t.dataset.q !== '1';
+        const id = tg.dataset.id, name = tg.dataset.name, quiet = tg.dataset.q !== '1';
         await api(`/playlists/${id}/quiet`, { quiet });
-        toast(quiet ? `${name} stays off the home page.` : `${name} is back on the home page.`,
+        toast(quiet ? t('{name} stays off the home page.', { name }) : t('{name} is back on the home page.', { name }),
           quiet ? async () => { await api(`/playlists/${id}/quiet`, { quiet: false }); await route(); } : undefined);
         return route();
       }
       case 'seek': {
-        const secs = +t.dataset.t;
+        const secs = +tg.dataset.t;
         $('#player').scrollIntoView({ block: 'nearest' });
         if (player) { player.seek(secs); player.play(); return; }
         if (CARDS[vid]) CARDS[vid].resume = secs;
@@ -1478,102 +1543,102 @@ document.addEventListener('click', async e => {
       }
       case 'moredesc': {
         const box = $('#main .ytdesc'), open = box.classList.toggle('clamp');
-        t.textContent = open ? 'Show more' : 'Show less';
+        tg.innerHTML = open ? T('Show more') : T('Show less');
         return;
       }
       case 'jumpnext': { const li = $('#main .plrows .nextup'); if (li) li.scrollIntoView({ block: 'center' }); return; }
       case 'closekeys': $('#keys').close(); return;
-      case 'takeoutgo': return await takeoutImport(t);
+      case 'takeoutgo': return await takeoutImport(tg);
       case 'takeoutcancel': $('#takeoutres').innerHTML = ''; return;
       case 'forgetimport':
-        if (t.dataset.sure) {
+        if (tg.dataset.sure) {
           const r = await api('/takeout/forget', {});
-          toast(`Took back ${r.watched.toLocaleString()} watched marks and ${r.ratings.toLocaleString()} likes`);
+          toast(t('Took back {watched} watched marks and {likes} likes', { watched: r.watched.toLocaleString(LOC), likes: r.ratings.toLocaleString(LOC) }));
           await reboot(); return route();
         }
-        t.dataset.sure = 1; t.textContent = 'Really take it back? Click again';
+        tg.dataset.sure = 1; tg.textContent = t('Really take it back? Click again');
         return;
       case 'menu':
         e.stopPropagation();
-        if (!pop.hidden && popAnchor === t) return closePopup();
-        return menuPopup(vid, t, host);
+        if (!pop.hidden && popAnchor === tg) return closePopup();
+        return menuPopup(vid, tg, host);
       case 'watch': location.hash = vhref({ ...(CARDS[vid] || { vid }), ...(host && host.dataset.pl ? { pl: host.dataset.pl } : {}) }, true); return;
       case 'play': e.preventDefault(); return startPlayer(vid);
       case 'intent': {
-        api('/intent', { intent: t.dataset.kind }).catch(() => { /* only a count for the Review page */ });
-        setIntent(t.dataset.kind, vid);
+        api('/intent', { intent: tg.dataset.kind }).catch(() => { /* only a count for the Review page */ });
+        setIntent(tg.dataset.kind, vid);
         $('#player').dataset.asked = 1;
         return startPlayer(vid);
       }
-      case 'sbskip': if (player) player.seek(+t.dataset.t); t.remove(); return;
+      case 'sbskip': if (player) player.seek(+tg.dataset.t); tg.remove(); return;
       case 'dl': return await dlStart(vid);
       case 'dlstop': return await dlRemove(vid, true);
       case 'dlrm': return await dlRemove(vid, false);
-      case 'showrel': t.remove(); $('.watch').classList.remove('playing'); return;
+      case 'showrel': tg.remove(); $('.watch').classList.remove('playing'); return;
       case 'seen': return await setWatched(vid, !(CARDS[vid] && CARDS[vid].watched));
       case 'list': e.stopPropagation(); return listPopup(vid, anchor, host);
       case 'like': case 'dislike': case 'unrate': {
-        const want = { like: 1, dislike: -1, unrate: 0 }[t.dataset.act];
+        const want = { like: 1, dislike: -1, unrate: 0 }[tg.dataset.act];
         const r = (CARDS[vid] && CARDS[vid].rating) === want ? 0 : want;
         await api('/rate/' + vid, { rating: r });
         markRated(vid, r);
-        toast(r > 0 ? 'Liked. Home leans towards its channel.' : r < 0 ? 'Disliked. Its channel comes up less.' : 'Rating removed.');
+        toast(r > 0 ? t('Liked. Home leans towards its channel.') : r < 0 ? t('Disliked. Its channel comes up less.') : t('Rating removed.'));
         if (/^#\/(library\/liked|liked)/.test(location.hash) || (r < 0 && routeName() === '')) return route();
         return;
       }
       case 'hide':
         await api('/hide/' + vid, { hidden: true });
-        toast('Hidden. It is listed at the end of History.', async () => { await api('/hide/' + vid, { hidden: false }); await route(); });
+        toast(t('Hidden. It is listed at the end of History.'), async () => { await api('/hide/' + vid, { hidden: false }); await route(); });
         if (location.hash.startsWith('#/v/')) history.back(); else if (host) host.remove();
         return;
       case 'unhide': await api('/hide/' + vid, { hidden: false }); return route();
       case 'filters': {
         const panel = $('#main .filters');
         panel.hidden = !panel.hidden;
-        t.classList.toggle('on', !panel.hidden); t.setAttribute('aria-expanded', !panel.hidden);
+        tg.classList.toggle('on', !panel.hidden); tg.setAttribute('aria-expanded', !panel.hidden);
         return;
       }
       case 'reshuffle':
         await api('/reshuffle', {});
         if (routeName() === '') await route(); else location.hash = '#/';
-        return toast('Different suggestions dealt.');
+        return toast(t('Different suggestions dealt.'));
       case 'refresh': {
-        t.disabled = true; t.textContent = 'Checking…';
+        tg.disabled = true; tg.textContent = t('Checking…');
         const r = await api('/refresh_uploads', {});
-        toast(`${r.added} new upload${r.added === 1 ? '' : 's'} found` + (r.errors.length ? `; ${r.errors.length} problem(s): ${r.errors[0]}` : ''));
+        toast(tn(r.added, '{n} new upload found', '{n} new uploads found') + (r.errors.length ? t('; {n} problem(s): {first}', { n: r.errors.length, first: r.errors[0] }) : ''));
         return await refresh();
       }
       case 'plall': case 'plnone':
-        document.querySelectorAll('#plresults .plpick:not(:disabled)').forEach(b => { b.checked = t.dataset.act === 'plall'; });
+        document.querySelectorAll('#plresults .plpick:not(:disabled)').forEach(b => { b.checked = tg.dataset.act === 'plall'; });
         return plCount();
       case 'plgo': {
         const picked = [...document.querySelectorAll('#plresults .plpick:checked')].map(b => chanLists[b.dataset.i]);
-        t.disabled = true; t.textContent = 'Importing…';
+        tg.disabled = true; tg.textContent = t('Importing…');
         let ok = 0, videos = 0, last, err;            // a channel's playlists: fetched from YouTube one at a time
         for (const [i, p] of picked.entries()) {
-          t.textContent = `Importing ${i + 1} of ${picked.length}…`;
+          tg.textContent = t('Importing {i} of {n}…', { i: i + 1, n: picked.length });
           try { const r = await api('/playlists/import', { url: p.yt_id }); ok++; videos += r.count; last = r.id; }
           catch (e2) { err = e2.message; if (/key|quota/i.test(err)) break; }
         }
-        toast(`Imported ${ok} playlist${ok === 1 ? '' : 's'}: ${videos} videos` + (err ? `. ${picked.length - ok} failed: ${err}` : ''));
+        toast(tn(ok, 'Imported {n} playlist: {videos} videos', 'Imported {n} playlists: {videos} videos', { videos }) + (err ? t('. {n} failed: {why}', { n: picked.length - ok, why: err }) : ''));
         await reboot();
         if (ok === 1 && picked.length === 1) location.hash = '#/playlist/' + last; else await route();
         return;
       }
       case 'plsync': {
-        t.disabled = true; t.textContent = 'Syncing…';
-        const r = await api(`/playlists/${t.dataset.id}/sync`, {});
+        tg.disabled = true; tg.textContent = t('Syncing…');
+        const r = await api(`/playlists/${tg.dataset.id}/sync`, {});
         toast(syncMsg(r));
         return await refresh();
       }
       case 'up': case 'down':
-        await api(`/playlists/${host.dataset.pl}/move`, { vid, dir: e.shiftKey ? (t.dataset.act === 'up' ? 'top' : 'bottom') : t.dataset.act });
+        await api(`/playlists/${host.dataset.pl}/move`, { vid, dir: e.shiftKey ? (tg.dataset.act === 'up' ? 'top' : 'bottom') : tg.dataset.act });
         return route();
       case 'unlist': {
         const pl = host.dataset.pl, next = host.nextElementSibling, before = next ? next.dataset.vid : null;
         await api(`/playlists/${pl}/remove`, { vid });
         if (+pl === B.watch_later) markLater(vid, false);
-        toast('Removed from the playlist.', async () => {   // back where it was
+        toast(t('Removed from the playlist.'), async () => {   // back where it was
           await api(`/playlists/${pl}/add`, { vid });
           await api(`/playlists/${pl}/move`, { vid, before });
           await refresh();
@@ -1581,22 +1646,22 @@ document.addEventListener('click', async e => {
         return await refresh();
       }
       case 'delpl':
-        if (t.dataset.sure) { await api('/playlists/' + t.dataset.id, undefined, 'DELETE'); await reboot(); location.hash = '#/playlists'; }
-        else { t.dataset.sure = 1; t.textContent = 'Really delete? Click again'; }
+        if (tg.dataset.sure) { await api('/playlists/' + tg.dataset.id, undefined, 'DELETE'); await reboot(); location.hash = '#/playlists'; }
+        else { tg.dataset.sure = 1; tg.textContent = t('Really delete? Click again'); }
         return;
     }
-  } catch (err) { fail(err); if (['refresh', 'plsync', 'plgo', 'sugrefresh'].includes(t.dataset.act)) route(); }
+  } catch (err) { fail(err); if (['refresh', 'plsync', 'plgo', 'sugrefresh'].includes(tg.dataset.act)) route(); }
 });
 
 let chanLists = [];                 // a channel's playlists, offered in #plresults to pick from
 const plCount = () => {
   const n = document.querySelectorAll('#plresults .plpick:checked').length;
   const b = $('#plgo');
-  b.textContent = `Import ${n} selected`; b.disabled = !n;
+  b.textContent = t('Import {n} selected', { n }); b.disabled = !n;
 };
 const syncMsg = r => {
-  const bits = [r.added && `${r.added} added`, r.removed && `${r.removed} removed`, r.unavailable && `${r.unavailable} no longer on YouTube`].filter(Boolean);
-  return `"${r.name}": ` + (bits.join(', ') || 'already up to date');
+  const bits = [r.added && t('{n} added', { n: r.added }), r.removed && t('{n} removed', { n: r.removed }), r.unavailable && t('{n} no longer on YouTube', { n: r.unavailable })].filter(Boolean);
+  return t('"{name}": {changes}', { name: r.name, changes: bits.join(t(', ')) || t('already up to date') });
 };
 
 document.addEventListener('change', async e => {
@@ -1616,21 +1681,21 @@ document.addEventListener('change', async e => {
   }
   if (e.target.dataset.num) {
     const k = e.target.dataset.num, n = +e.target.value;
-    try { await api('/settings', { [k]: n }); B[k] = n; toast('Saved.'); } catch (err) { fail(err); }
+    try { await api('/settings', { [k]: n }); B[k] = n; toast(t('Saved.')); } catch (err) { fail(err); }
     return;
   }
   if (e.target.dataset.sb) {
     const k = e.target.dataset.sb, a = e.target.value;
-    try { await api('/settings', { sb: { [k]: a } }); B.sb[k] = a; toast('Saved.'); } catch (err) { fail(err); }
+    try { await api('/settings', { sb: { [k]: a } }); B.sb[k] = a; toast(t('Saved.')); } catch (err) { fail(err); }
     return;
   }
   if (e.target.dataset.nat) {
     NATIVE.setPref(e.target.dataset.nat, e.target.type === 'checkbox' ? String(e.target.checked) : e.target.value);
-    return toast('Saved.');
+    return toast(t('Saved.'));
   }
   if (e.target.classList.contains('plpick')) return plCount();
   if (e.target.dataset.set) {
-    try { B.settings = await api('/settings', { [e.target.dataset.set]: e.target.checked }); renderSide(); toast('Saved.'); }
+    try { B.settings = await api('/settings', { [e.target.dataset.set]: e.target.checked }); renderSide(); toast(t('Saved.')); }
     catch (err) { e.target.checked = !e.target.checked; fail(err); }
   }
 });
@@ -1643,32 +1708,105 @@ document.addEventListener('submit', async e => {
     else if (f.id === 'plnew') { await api('/playlists', { name: data.name }); await refresh(); }
     else if (f.id === 'popnew') {
       await api('/playlists', { name: data.name, vid: $('#popup').dataset.pv });
-      closePopup(); toast('Playlist created'); await reboot();
+      closePopup(); toast(t('Playlist created')); await reboot();
     } else if (f.id === 'plimport' && !/[?&]list=/.test(data.url) && /@|\/(channel|c|user)\/|^\s*UC[\w-]{22}\s*$/.test(data.url)) {
       const d = await api('/playlists/channel', { url: data.url });
       chanLists = d.items;
       $('#plresults').innerHTML = d.items.length ? `<div class="rows">
-        <div class="r plain subhead"><div class="name"><b>${d.items.length} public playlist${d.items.length === 1 ? '' : 's'} by ${esc(d.channel)}</b>
-          <div class="sub">Tick the ones to import</div></div>
-          <button class="pill" data-act="plall">All</button><button class="pill" data-act="plnone">None</button>
+        <div class="r plain subhead"><div class="name"><b>${Tn(d.items.length, '{n} public playlist by {channel}', '{n} public playlists by {channel}', { channel: d.channel })}</b>
+          <div class="sub">${T('Tick the ones to import')}</div></div>
+          <button class="pill" data-act="plall">${T('All')}</button><button class="pill" data-act="plnone">${T('None')}</button>
           <button class="pill solid" data-act="plgo" id="plgo"></button></div>
         ${d.items.map((p, i) => `<label class="r plain"><input type="checkbox" class="plpick" data-i="${i}" ${p.existing ? 'disabled' : ''}>
-          <div class="name"><b>${esc(p.name)}</b><div class="sub">${p.total} video${p.total === 1 ? '' : 's'}</div></div>
-          ${p.existing ? '<span class="muted">Already imported</span>' : ''}</label>`).join('')}</div>`
-        : `<p class="empty">${esc(d.channel)} has no public playlists.</p>`;
+          <div class="name"><b>${esc(p.name)}</b><div class="sub">${Tn(p.total, '{n} video', '{n} videos')}</div></div>
+          ${p.existing ? `<span class="muted">${T('Already imported')}</span>` : ''}</label>`).join('')}</div>`
+        : `<p class="empty">${T('{channel} has no public playlists.', { channel: d.channel })}</p>`;
       if (d.items.length) plCount();
     } else if (f.id === 'plimport') {
-      toast('Importing from YouTube…');
+      toast(t('Importing from YouTube…'));
       const r = await api('/playlists/import', { url: data.url });
-      toast(r.synced ? 'Already imported. ' + syncMsg(r) : `Imported "${r.name}": ${r.count} videos` + (r.skipped ? ` (${r.skipped} unavailable)` : ''));
+      toast(r.synced ? t('Already imported. {changes}', { changes: syncMsg(r) }) : t('Imported "{name}": {n} videos', { name: r.name, n: r.count }) + (r.skipped ? t(' ({n} unavailable)', { n: r.skipped }) : ''));
       await reboot(); location.hash = '#/playlist/' + r.id;
     } else if (f.id === 'chanurl') {
-      const r = await api('/follow_url', { url: data.url }); toast('Following ' + r.channel); await refresh();
+      const r = await api('/follow_url', { url: data.url }); toast(t('Following {channel}', { channel: r.channel })); await refresh();
     }
   } catch (err) { fail(err); }
 });
 
 // ---------------------------------------------------------------- chrome: menu, theme, shortcuts
+
+// The fixed text of index.html is English there, marked for translation: data-t on an element whose text is a
+// string (a <kbd> inside it stands as {0}, {1}… in the key and is kept as it is), data-t-title, data-t-placeholder
+// and data-t-aria-label on one whose attribute is.
+function translateStatic() {
+  document.documentElement.lang = PT.lang;
+  if (!PT.dict) return;
+  document.documentElement.style.setProperty('--t-watched', JSON.stringify(t('Watched')));   // style.css's label on a watched thumbnail
+  document.querySelectorAll('[data-t]').forEach(el => {
+    const kids = [...el.children];
+    let i = 0;
+    const key = [...el.childNodes].map(x => x.nodeType === Node.TEXT_NODE ? x.textContent : x.nodeType === Node.ELEMENT_NODE ? `{${i++}}` : '').join('').replace(/\s+/g, ' ').trim();
+    const tr = tdict(key);
+    if (tr === null) return;
+    el.dataset.en = el.textContent.replace(/\s+/g, ' ').trim();
+    el.replaceChildren(...tr.split(/\{(\d+)\}/).map((x, j) => j % 2 ? kids[+x] : document.createTextNode(x)).filter(Boolean));
+  });
+  for (const a of ['title', 'placeholder', 'aria-label'])
+    document.querySelectorAll(`[data-t-${a}]`).forEach(el => el.setAttribute(a, t(el.getAttribute(a))));
+}
+translateStatic();
+
+// The English of a translated piece ([data-en]): shown in a small bubble when the mouse rests on it, or on a long
+// press on a touch screen. The long press that shows it does nothing else (no click, no link menu); a press inside
+// the player is left alone, as is text selection outside links and buttons.
+const enTip = (() => {
+  let box = null, el = null, timer = null, hideT = null, press = null, pressShown = false;
+  const hide = () => { clearTimeout(timer); clearTimeout(hideT); el = null; if (box) box.hidden = true; };
+  const show = (target, ms) => {
+    if (!box) { box = document.createElement('div'); box.id = 'entip'; box.setAttribute('role', 'tooltip'); document.body.appendChild(box); }
+    box.textContent = target.dataset.en;
+    box.hidden = false;
+    const r = target.getBoundingClientRect(), w = box.offsetWidth, h = box.offsetHeight;
+    box.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2)) + 'px';
+    box.style.top = (r.top - h - 6 >= 8 ? r.top - h - 6 : r.bottom + 6) + 'px';
+    clearTimeout(hideT);
+    if (ms) hideT = setTimeout(hide, ms);
+  };
+  const of = e => PT.dict && e.target.closest && !e.target.closest('.pshield, .pbar') ? e.target.closest('[data-en]') : null;
+  document.addEventListener('pointerover', e => {
+    if (e.pointerType !== 'mouse') return;
+    const x = of(e);
+    if (x === el) return;
+    hide();
+    if (x) { el = x; timer = setTimeout(() => { if (el === x && x.isConnected) show(x); }, 500); }
+  });
+  const long = x => { clearTimeout(timer); pressShown = true; show(x, 2500); };
+  document.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse') return hide();
+    const x = of(e);
+    clearTimeout(timer);
+    pressShown = false;
+    press = x ? { x: e.clientX, y: e.clientY, el: x } : null;
+    if (x) timer = setTimeout(() => long(x), 450);
+  });
+  document.addEventListener('pointermove', e => {
+    if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) { clearTimeout(timer); press = null; }
+  });
+  for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, e => {
+    if (e.pointerType === 'mouse') return;
+    clearTimeout(timer); press = null;
+    if (pressShown) setTimeout(() => { pressShown = false; }, 400);   // after the click this press may still make
+  });
+  // the browser's own long press (a link's menu) may come first: it shows the English instead
+  document.addEventListener('contextmenu', e => {
+    if (press && !pressShown) long(press.el);
+    if (pressShown && e.target.closest && e.target.closest('a, button, label')) e.preventDefault();
+  });
+  document.addEventListener('click', e => { if (pressShown) { e.preventDefault(); e.stopPropagation(); pressShown = false; } }, true);
+  addEventListener('scroll', hide, { passive: true });
+  addEventListener('hashchange', hide);
+  return { hide };
+})();
 
 $('#menu').addEventListener('click', () => {
   if (matchMedia('(max-width: 800px)').matches) { document.body.classList.toggle('drawer'); return; }
@@ -1795,7 +1933,7 @@ async function zipEntries(file) {
   const tl = Math.min(file.size, 65557), tail = await view(file.size - tl, tl);
   let e = -1;
   for (let i = tl - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { e = i; break; }
-  if (e < 0) throw new Error(`${file.name} is not a zip file, or is not complete`);
+  if (e < 0) throw new Error(t('{file} is not a zip file, or is not complete', { file: file.name }));
   let count = tail.getUint16(e + 10, true), size = tail.getUint32(e + 12, true), off = tail.getUint32(e + 16, true);
   if (e >= 20 && tail.getUint32(e - 20, true) === 0x07064b50) {     // zip64: over 4 GB or 65,535 entries
     const z = await view(Number(tail.getBigUint64(e - 12, true)), 56);
@@ -1834,21 +1972,21 @@ async function takeoutFiles(picked) {
   }
   if (out.some(f => /youtube/i.test(f.path))) out = out.filter(f => /youtube/i.test(f.path));
   const big = out.filter(f => f.size > TO_MAX);
-  if (big.length) toast(`Left out, too large to be part of a YouTube export: ${big.map(f => f.path.split('/').pop()).join(', ')}`);
+  if (big.length) toast(t('Left out, too large to be part of a YouTube export: {files}', { files: big.map(f => f.path.split('/').pop()).join(', ') }));
   return out.filter(f => f.size <= TO_MAX);
 }
 
 async function takeoutScan(picked) {
   const box = $('#takeoutres');
   if (!picked.length || !box) return;
-  box.innerHTML = '<p class="note">Reading…</p>';
+  box.innerHTML = `<p class="note">${T('Reading…')}</p>`;
   try {
     const files = await takeoutFiles(picked);
-    if (!files.length) throw new Error('nothing from YouTube in there. Pick the Takeout .zip, its unzipped folder, or files from its "YouTube and YouTube Music" folder.');
+    if (!files.length) throw new Error(t('nothing from YouTube in there. Pick the Takeout .zip, its unzipped folder, or files from its "YouTube and YouTube Music" folder.'));
     const token = Math.random().toString(36).slice(2) + Date.now().toString(36);
     for (const [i, f] of files.entries()) {
-      box.innerHTML = `<p class="note">Reading ${i + 1} of ${files.length} files…</p>`;
-      const r = await fetch('/api/takeout/file?' + qs({ token, name: f.path }), { method: 'POST', body: await f.open() });
+      box.innerHTML = `<p class="note">${T('Reading {i} of {n} files…', { i: i + 1, n: files.length })}</p>`;
+      const r = await fetch(PT.base + '/api/takeout/file?' + qs({ token, name: f.path }), { method: 'POST', body: await f.open() });
       if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(typeof d.detail === 'string' ? d.detail : r.statusText); }
     }
     takeoutShow(token, await api('/takeout/summary?' + qs({ token })));
@@ -1858,40 +1996,40 @@ async function takeoutScan(picked) {
 // One row per kind of data found, ticked when it would bring something new; channels and playlists can be
 // picked one by one under "Choose".
 function takeoutShow(token, d) {
-  const n = x => x.toLocaleString(), s = (x, one, many) => `${n(x)} ${x === 1 ? one : many}`;
-  const mon = day => new Date(day + 'T12:00').toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
+  const n = x => x.toLocaleString(LOC), s = (x, one, many) => Tn(x, one, many, { n: n(x) });   // markup
+  const mon = day => new Date(day + 'T12:00').toLocaleDateString(LOC, { month: 'short', year: 'numeric' });
   const part = (key, title, bits, fresh, picks) => `<div class="r plain">
     <input type="checkbox" class="tokind" id="to-${key}" data-part="${key}" ${fresh ? 'checked' : 'disabled'}>
     <div class="name"><label for="to-${key}"><b>${title}</b></label><div class="sub">${bits.filter(Boolean).join(' &middot; ')}</div>
-      ${picks && fresh ? `<details><summary>Choose</summary><div class="topicks">${picks}</div></details>` : ''}</div></div>`;
+      ${picks && fresh ? `<details><summary>${T('Choose')}</summary><div class="topicks">${picks}</div></details>` : ''}</div></div>`;
   const pick = (key, v, on, name, note) => `<label><input type="checkbox" class="topick" data-part="${key}" data-v="${esc(v)}" ${on ? 'checked' : 'disabled'}>
     <span>${esc(name)}</span><span class="muted">${note}</span></label>`;
   let h = '';
   if (d.history) {
     const x = d.history;
-    h += part('history', 'Watch history', [s(x.videos, 'video', 'videos') + (x.first ? `, ${mon(x.first)} to ${mon(x.last)}` : ''),
-      x.new ? `${n(x.new)} not marked watched here yet` : 'all marked watched already'], x.new);
+    h += part('history', T('Watch history'), [s(x.videos, '{n} video', '{n} videos') + (x.first ? T(', {from} to {to}', { from: mon(x.first), to: mon(x.last) }) : ''),
+      x.new ? T('{n} not marked watched here yet', { n: n(x.new) }) : T('all marked watched already')], x.new);
   }
   if (d.likes) {
     const x = d.likes;
-    h += part('likes', 'Liked videos', [s(x.videos, 'video', 'videos'), x.new ? `${n(x.new)} not liked here yet` : 'all liked already'], x.new);
+    h += part('likes', T('Liked videos'), [s(x.videos, '{n} video', '{n} videos'), x.new ? T('{n} not liked here yet', { n: n(x.new) }) : T('all liked already')], x.new);
   }
   if (d.subs) {
     const fresh = d.subs.filter(c => !c.followed);
-    h += part('subs', 'Subscriptions', [s(d.subs.length, 'channel', 'channels'), fresh.length ? `${n(fresh.length)} not followed yet` : 'all followed already'],
-      fresh.length, d.subs.map(c => pick('subs', c.id, !c.followed, c.name, c.followed ? 'following' : '')).join(''));
+    h += part('subs', T('Subscriptions'), [s(d.subs.length, '{n} channel', '{n} channels'), fresh.length ? T('{n} not followed yet', { n: n(fresh.length) }) : T('all followed already')],
+      fresh.length, d.subs.map(c => pick('subs', c.id, !c.followed, c.name, c.followed ? T('following') : '')).join(''));
   }
   if (d.playlists) {
     const fresh = d.playlists.filter(p => p.new), videos = fresh.reduce((t, p) => t + p.new, 0);
     const unknown = !B.has_key && fresh.reduce((t, p) => t + p.unknown, 0);
-    h += part('playlists', 'Playlists', [s(d.playlists.length, 'playlist', 'playlists'), fresh.length ? `${s(videos, 'video', 'videos')} to add` : 'all here already',
-      unknown && `${n(unknown)} not known here yet show once a YouTube key is set`], fresh.length,
-      d.playlists.map(p => pick('playlists', p.i, p.new, p.name, !p.new ? 'here already' : p.existing ? `adds ${p.new} to yours` : s(p.total, 'video', 'videos'))).join(''));
+    h += part('playlists', T('Playlists'), [s(d.playlists.length, '{n} playlist', '{n} playlists'), fresh.length ? T('{videos} to add', { videos: H(s(videos, '{n} video', '{n} videos')) }) : T('all here already'),
+      unknown && T('{n} not known here yet show once a YouTube key is set', { n: n(unknown) })], fresh.length,
+      d.playlists.map(p => pick('playlists', p.i, p.new, p.name, !p.new ? T('here already') : p.existing ? T('adds {n} to yours', { n: p.new }) : s(p.total, '{n} video', '{n} videos'))).join(''));
   }
   const box = $('#takeoutres');
   box.dataset.token = token;
   box.innerHTML = `<div class="rows takeout">${h}
-    <div class="r plain"><button class="pill solid" data-act="takeoutgo" id="takeoutgo">Import</button><button class="pill" data-act="takeoutcancel">Cancel</button></div></div>`;
+    <div class="r plain"><button class="pill solid" data-act="takeoutgo" id="takeoutgo">${T('Import')}</button><button class="pill" data-act="takeoutcancel">${T('Cancel')}</button></div></div>`;
   takeoutCount();
 }
 const takeoutCount = () => { $('#takeoutgo').disabled = !document.querySelector('#takeoutres .tokind:checked'); };
@@ -1899,17 +2037,18 @@ const takeoutCount = () => { $('#takeoutgo').disabled = !document.querySelector(
 async function takeoutImport(btn) {
   const box = $('#takeoutres'), on = k => !!(box.querySelector(`#to-${k}`) || {}).checked;
   const picks = k => on(k) ? [...box.querySelectorAll(`.topick[data-part="${k}"]:checked`)].map(b => b.dataset.v) : [];
-  btn.disabled = true; btn.textContent = 'Importing…';
+  btn.disabled = true; btn.textContent = t('Importing…');
   let r;
   try {
     r = await api('/takeout/import', { token: box.dataset.token, history: on('history'), likes: on('likes'),
       subs: picks('subs'), playlists: picks('playlists').map(Number) });
-  } catch (err) { btn.disabled = false; btn.textContent = 'Import'; throw err; }
-  const n = x => x.toLocaleString(), pl = r.playlists;
-  const bits = [r.watched && `${n(r.watched)} marked watched`, r.liked && `${n(r.liked)} liked`,
-    r.followed && `following ${n(r.followed)} more channel${r.followed === 1 ? '' : 's'}`,
-    pl && pl.videos && `${n(pl.videos)} video${pl.videos === 1 ? '' : 's'} in ${n(pl.ids.length)} playlist${pl.ids.length === 1 ? '' : 's'}`].filter(Boolean);
-  toast(bits.length ? 'Brought in: ' + bits.join(', ') + '.' + (pl && pl.pending ? ` ${n(pl.pending)} playlist videos wait for a YouTube key.` : '') : 'Nothing new to bring in.');
+  } catch (err) { btn.disabled = false; btn.innerHTML = T('Import'); throw err; }
+  const n = x => x.toLocaleString(LOC), pl = r.playlists;
+  const bits = [r.watched && t('{n} marked watched', { n: n(r.watched) }), r.liked && t('{n} liked', { n: n(r.liked) }),
+    r.followed && tn(r.followed, 'following {n} more channel', 'following {n} more channels', { n: n(r.followed) }),
+    pl && pl.videos && t(pl.videos === 1 ? (pl.ids.length === 1 ? '{n} video in {k} playlist' : '{n} video in {k} playlists') : (pl.ids.length === 1 ? '{n} videos in {k} playlist' : '{n} videos in {k} playlists'),
+      { n: n(pl.videos), k: n(pl.ids.length) })].filter(Boolean);
+  toast(bits.length ? t('Brought in: {what}.', { what: bits.join(t(', ')) }) + (pl && pl.pending ? t(' {n} playlist videos wait for a YouTube key.', { n: n(pl.pending) }) : '') : t('Nothing new to bring in.'));
   await reboot();
   return route();
 }
@@ -1955,6 +2094,7 @@ window.addEventListener('hashchange', async () => {
 });
 
 (async () => {
+  if (NATIVE && NATIVE.profile) NATIVE.profile(PT.base);   // the phone opens this profile next time, and reports watching to it
   try {
     await reboot();
     if (NATIVE) {                   // downloads left running by an earlier visit
@@ -1963,5 +2103,5 @@ window.addEventListener('hashchange', async () => {
       if (Object.values(d.jobs).some(j => j.state !== 'error')) dlWatch();
     }
     await route();
-  } catch (e) { main(`<p class="note err">Could not reach the PersonalTube server: ${esc(e.message)}</p>`); }
+  } catch (e) { main(`<p class="note err">${T('Could not reach the PersonalTube server: {why}', { why: e.message })}</p>`); }
 })();
