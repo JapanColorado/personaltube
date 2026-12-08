@@ -5,7 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// The app is a WebView showing the pages of the PersonalTube server on the VPS (https://yt.rdwhite.fyi, behind
+// The app is a WebView showing the pages of the PersonalTube server on the VPS (https://yt.russelldwhite.com, behind
 // Cloudflare Access), plus a native video player (NewPipeExtractor finds the streams, Media3 plays them; see
 // NativePlayer.kt), native downloads, and an offline screen that plays them. Changes to the server or the pages
 // reach the phone with the next deploy, without a new build.
@@ -55,7 +55,7 @@ android {
             buildConfigField("String", "SERVER", "\"http://10.0.2.2:8780\"")
         }
         release {
-            buildConfigField("String", "SERVER", "\"https://yt.rdwhite.fyi\"")
+            buildConfigField("String", "SERVER", "\"https://yt.russelldwhite.com\"")
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }

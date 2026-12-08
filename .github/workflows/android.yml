@@ -1,7 +1,7 @@
 # Every push to main that passes the checks publishes a signed APK as a GitHub release, which
 # Obtainium on the phone installs as an update. PRs and docs-only pushes just run the checks.
 # Only android/ is built into the APK: the app shows the pages of the server on the VPS
-# (https://yt.rdwhite.fyi), so changes to server.py, static/ or the library need a deploy, not a release.
+# (https://yt.russelldwhite.com), so changes to server.py, static/ or the library need a deploy, not a release.
 name: Android
 
 on:

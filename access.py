@@ -1,4 +1,4 @@
-"""Cloudflare Access check for the server copy (https://yt.rdwhite.fyi).
+"""Cloudflare Access check for the server copy (https://yt.russelldwhite.com).
 
 Cloudflare Access puts a login in front of the hostname and adds a signed token (a JWT, header
 Cf-Access-Jwt-Assertion) to every request it lets through. Verifying it here means the server refuses anything

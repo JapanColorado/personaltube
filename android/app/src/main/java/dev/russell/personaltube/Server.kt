@@ -12,7 +12,7 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * The PersonalTube server on the VPS (https://yt.rdwhite.fyi, behind Cloudflare Access), as the app's own Kotlin code
+ * The PersonalTube server on the VPS (https://yt.russelldwhite.com, behind Cloudflare Access), as the app's own Kotlin code
  * reaches it: the player's SponsorBlock lookups and its watch reports. Calls carry the WebView's cookies, so the
  * Access login made in the page counts here too. An expired login answers with a redirect or an HTML login page, so
  * only a 2xx JSON answer counts as an answer.
