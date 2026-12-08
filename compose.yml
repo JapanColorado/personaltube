@@ -25,7 +25,7 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 700m  # the VPS has 1.8 GB and no swap; keep a runaway from taking the finance app down with it
+    mem_limit: 1536m  # the VPS has 7.7 GB and 2 GB of swap; keep a runaway from taking the other apps down with it
     networks: [edge]
 
 networks:

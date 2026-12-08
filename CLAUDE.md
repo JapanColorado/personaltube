@@ -77,6 +77,6 @@ YouTube API calls go through `yt()`, which turns failures into `HTTPException`s 
 ## Constraints
 
 - YouTube API data must not be redistributed: `state.db` (and the old `youtube_meta.jsonl`, `sync/`) stay gitignored, and the key never goes in a file.
-- The server uses only the standard library plus FastAPI/uvicorn and PyJWT (with cryptography, for `access.py`). Add new dependencies through `pixi.toml` (the Docker image installs from `pixi.lock`), and keep the VPS's 1.8 GB in mind: the container is capped at 700 MB.
+- The server uses only the standard library plus FastAPI/uvicorn and PyJWT (with cryptography, for `access.py`). Add new dependencies through `pixi.toml` (the Docker image installs from `pixi.lock`), and keep the VPS's memory in mind (7.7 GB, shared with the other apps): the container is capped at 1.5 GB.
 - Quota: 10,000 units a day. A back catalog costs about 20 units a channel a month, featured channels 1 unit a followed channel a week, a YouTube search 100; keep new API uses cached and rare.
 - For DeArrow and SponsorBlock data, look videos up by hash prefix, and never submit to their APIs.
